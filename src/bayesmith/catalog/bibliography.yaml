@@ -35,3 +35,31 @@ references:
     title: scikit-optimize archived upstream repository
     url: https://github.com/scikit-optimize/scikit-optimize
     kind: primary
+  watanabe2023:
+    title: "Tree-structured Parzen Estimator: Understanding Its Theory and Analyzing Its Behavior"
+    url: https://doi.org/10.48550/arXiv.2304.11127
+    kind: primary
+  ament2023:
+    title: Unexpected Improvements to Expected Improvement for Bayesian Optimization
+    url: https://doi.org/10.48550/arXiv.2310.20708
+    kind: primary
+  daulton2021:
+    title: "Parallel Bayesian Optimization of Multiple Noisy Objectives with Expected Hypervolume Improvement"
+    url: https://doi.org/10.48550/arXiv.2105.08195
+    kind: primary
+  lindauer2022:
+    title: "SMAC3: A Versatile Bayesian Optimization Package for Hyperparameter Optimization"
+    url: https://doi.org/10.48550/arXiv.2109.09831
+    kind: primary
+  garrido_merchan2020:
+    title: Dealing with Categorical and Integer-Valued Variables in Bayesian Optimization with Gaussian Processes
+    url: https://doi.org/10.1016/j.neucom.2020.02.077
+    kind: primary
+  eriksson2019:
+    title: Scalable Global Optimization via Local Bayesian Optimization
+    url: https://doi.org/10.48550/arXiv.1910.01739
+    kind: primary
+  binois2022:
+    title: A Survey on High-dimensional Gaussian Process Modeling with Application to Bayesian Optimization
+    url: https://doi.org/10.1145/3545611
+    kind: primary

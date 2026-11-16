@@ -35,3 +35,15 @@ methods:
     status: established
     citation_keys: [optuna]
     backend_bindings: {optuna: {callable: bayesmith.harness.constraints_pass}}
+  noise_aware_gp:
+    category: kernel
+    rule_ids: [R_NOISE_AWARE_GP]
+    status: hypothesis
+    citation_keys: [gpml2006, ament2023]
+    backend_bindings: {botorch: {callable: gpytorch.kernels.ScaleKernel, kwargs: {base_kernel: MaternKernel, noise_model: inferred}}}
+  trust_region_bo:
+    category: sampler
+    rule_ids: [R_HIGH_DIM_TRUST_REGION]
+    status: hypothesis
+    citation_keys: [eriksson2019, binois2022]
+    backend_bindings: {botorch: {callable: botorch.generation.gen.gen_candidates_torch, kwargs: {strategy: turbo}}}

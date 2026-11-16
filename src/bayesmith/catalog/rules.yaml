@@ -35,3 +35,15 @@ rules:
     rationale: Impute failed outcomes conservatively and mark them so they are excluded from reported results.
     citation_keys: [bayesmith_imputation_heuristic]
     status: heuristic
+  - rule_id: R_NOISE_AWARE_GP
+    when: noisy_with_custom_kernel
+    recommend_method_id: noise_aware_gp
+    rationale: When the objective is known to be noisy and the backend supports custom kernels, configure an explicit noise model (heteroscedastic or inferred) instead of relying on the default nugget.
+    citation_keys: [gpml2006, ament2023]
+    status: hypothesis
+  - rule_id: R_HIGH_DIM_TRUST_REGION
+    when: high_dimensional
+    recommend_method_id: trust_region_bo
+    rationale: Standard GP-based BO degrades in high dimensions; trust-region methods (e.g. TuRBO) restrict local modelling to remain sample-efficient.
+    citation_keys: [eriksson2019, binois2022]
+    status: hypothesis
