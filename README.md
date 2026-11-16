@@ -32,7 +32,7 @@ failure_modes: [{mode: timeout, behavior: rare}]
 validity_oracle: "Compare output with reference data at a declared tolerance."
 ```
 
-Input code is read-only. Numeric constants are scanned from files up to 1 MB, with common generated/vendor directories skipped. Only YAML-defined profile fields are currently used by the planner; code-scan results are not yet automatically substituted into symbolic parameter definitions. Notes are retained as scope context; environment YAML can fill hardware facts.
+Input code is read-only. Numeric constants are scanned from files up to 1 MB, with common generated/vendor directories skipped. Code constants are scanned with line numbers and file provenance, matching parameters to resolve baseline values and source references. Notes are retained as scope context; environment YAML fills hardware context facts with topological validation (per-domain vs aggregate cache sizes). Pass `--interactive` to prompt for clarification on open questions before generating.
 
 ## What the planner chooses
 
