@@ -15,7 +15,7 @@ from typing import Any
 import yaml
 
 from bayesmith import __version__
-from bayesmith.backends.introspection import choose_backend
+from bayesmith.backends.introspection import choose_backend, verify_component
 from bayesmith.planner.rule_engine import plan
 from bayesmith.schemas.profile import ProblemProfile
 
@@ -53,21 +53,52 @@ def generate(
     dest.mkdir(parents=True, exist_ok=True)
     selected, introspection = choose_backend(backend)
     fired = plan(profile, selected)
+    methods_catalog = yaml.safe_load(
+        (Path(__file__).parents[1] / "catalog" / "methods.yaml").read_text(encoding="utf-8")
+    ).get("methods", {})
     bibliography = yaml.safe_load(
         (Path(__file__).parents[1] / "catalog" / "bibliography.yaml").read_text(encoding="utf-8")
     )["references"]
+
+    dropped_suggestions: list[dict[str, Any]] = []
+    if introspection.get(selected, {}).get("installed"):
+        for r in fired:
+            method_id = r["method"]
+            method_info = methods_catalog.get(method_id, {})
+            bindings = method_info.get("backend_bindings", {}).get(selected, {})
+            callable_path = bindings.get("callable")
+            if callable_path and "." in callable_path:
+                mod_name, func_name = callable_path.rsplit(".", 1)
+                test_kwargs = {
+                    k: (2026 if "seed" in k else True if "multivariate" in k else 0.15 if "margin" in k else v)
+                    for k, v in bindings.get("kwargs", {}).items()
+                }
+                res = verify_component(mod_name, func_name, test_kwargs)
+                if not res.get("verified"):
+                    dropped_suggestions.append(
+                        {
+                            "slot": method_info.get("category", "sampler"),
+                            "proposed_method": method_id,
+                            "reason": res.get("error") or "component signature verification failed",
+                            "fallback_method": "catalog_fallback",
+                        }
+                    )
+
     defaults = {
         p.name: (
             p.baseline if p.baseline is not None else (p.bounds[0] if p.bounds else p.choices[0])
         )
         for p in profile.parameters
     }
-    constraint_environment = {
-        key.upper(): value
-        for key, value in profile.hardware_context.model_dump(exclude_none=True).items()
-        if isinstance(value, (int, float, bool))
-    }
-    constraint_environment.update(profile.hardware_context.extra)
+    constraint_environment: dict[str, Any] = {}
+    for key, value in profile.hardware_context.model_dump(exclude_none=True).items():
+        if isinstance(value, (int, float, bool)):
+            constraint_environment[key] = value
+            constraint_environment[key.upper()] = value
+    for key, value in profile.hardware_context.extra.items():
+        if isinstance(value, (int, float, bool)):
+            constraint_environment[key] = value
+            constraint_environment[key.upper()] = value
     config: dict[str, Any] = {
         "profile": profile.model_dump(mode="json"),
         "backend": selected,
@@ -111,10 +142,11 @@ def generate(
         for r in fired
     )
     citation_keys = sorted({key for rule in fired for key in rule["citation_keys"]})
-    citation_section = "\n".join(
-        f"- `{key}`: [{bibliography[key]['title']}]({bibliography[key]['url']}) — {bibliography[key].get('kind', 'unverified')}"
-        for key in citation_keys
-    )
+    citation_lines = []
+    for key in citation_keys:
+        entry = bibliography.get(key, {"title": key, "url": "", "kind": "unverified"})
+        citation_lines.append(f"- `{key}`: [{entry['title']}]({entry['url']}) — {entry.get('kind', 'unverified')}")
+    citation_section = "\n".join(citation_lines)
     params = (
         "\n".join(
             f"| {p.name} | {p.type} | {p.bounds or p.choices} | {p.step or p.multiple_of or '—'} | {p.baseline} | {p.source_ref or 'brief/profile'} | {p.provenance} |"
@@ -138,6 +170,13 @@ def generate(
         if backend_note
         else ""
     )
+    dropped_warning = (
+        "\n> **Component Verification Warning:** The following proposed components failed verification and were replaced with Tier-1 fallbacks:\n"
+        + "\n".join(f"> - `{d['proposed_method']}`: {d['reason']}" for d in dropped_suggestions)
+        + "\n"
+        if dropped_suggestions
+        else ""
+    )
     plan_md = f"""# Tuning plan: {profile.problem}
 
 ## Recommendation
@@ -145,6 +184,7 @@ def generate(
 Backend: **{selected}** (generator version {__version__}; installed version {introspection.get(selected, {}).get("version", "not installed")}). The default profile is discrete and expense-conscious, so Optuna TPE is the Tier-1 sampler. The harness does not execute the target in the optimizer process.
 {warning}
 {backend_warning}
+{dropped_warning}
 ## Profile
 
 | Parameter | Type | Bounds/choices | Step | Baseline | Source | Provenance |
@@ -205,7 +245,7 @@ The generated config caps the study at {config["hard_caps"]["budget_trials"]} tr
         "backend_introspection": introspection,
         "selected_backend": selected,
         "fired_rules": fired,
-        "dropped_suggestions": [],
+        "dropped_suggestions": dropped_suggestions,
         "retrieved_sources": [],
         "llm_call_metadata": None,
         "planner": planner,

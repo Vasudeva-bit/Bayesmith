@@ -29,7 +29,8 @@ def _load_capabilities(backend: str) -> dict[str, Any]:
     path = _CATALOG_ROOT.parent / "backends" / "capabilities" / f"{backend}.yaml"
     if path.is_file():
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        return data.get("capabilities", {})
+        if isinstance(data, dict) and isinstance(data.get("capabilities"), dict):
+            return dict(data["capabilities"])
     return {}
 
 

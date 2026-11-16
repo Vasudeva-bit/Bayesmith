@@ -20,53 +20,60 @@ import yaml
 def valid(
     params: dict[str, object], constraints: list[dict[str, str]], environment: dict[str, object]
 ) -> bool:
-    # A tiny safe expression evaluator. Only parameter names and arithmetic/comparisons are accepted.
+    """Safe AST expression evaluator for pre-evaluation constraints."""
     import ast
     import operator
 
-    ops = {
+    bin_ops = {
         ast.Add: operator.add,
         ast.Sub: operator.sub,
         ast.Mult: operator.mul,
         ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
         ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+    }
+    cmp_ops = {
         ast.Eq: operator.eq,
         ast.NotEq: operator.ne,
         ast.Lt: operator.lt,
         ast.LtE: operator.le,
         ast.Gt: operator.gt,
         ast.GtE: operator.ge,
-        ast.And: operator.and_,
-        ast.Or: operator.or_,
     }
 
-    values = {**environment, **params}
+    values: dict[str, object] = {}
+    for k, v in environment.items():
+        values[k] = v
+        if isinstance(k, str):
+            values[k.upper()] = v
+    values.update(params)
 
     def ev(n: ast.AST):
         if isinstance(n, ast.Expression):
             return ev(n.body)
         if isinstance(n, ast.Constant) and isinstance(n.value, (int, float, bool)):
             return n.value
-        if isinstance(n, ast.Name) and n.id in values:
-            return values[n.id]
-        if isinstance(n, ast.BinOp) and type(n.op) in ops:
-            return ops[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.Name):
+            if n.id in values:
+                return values[n.id]
+            raise ValueError(f"unknown variable in constraint: {n.id}")
+        if isinstance(n, ast.BinOp) and type(n.op) in bin_ops:
+            return bin_ops[type(n.op)](ev(n.left), ev(n.right))
         if isinstance(n, ast.Compare):
             left = ev(n.left)
             for op, right in zip(n.ops, n.comparators):
-                if type(op) not in ops or not ops[type(op)](left, ev(right)):
+                if type(op) not in cmp_ops or not cmp_ops[type(op)](left, ev(right)):
                     return False
                 left = ev(right)
             return True
-        if isinstance(n, ast.BoolOp) and type(n.op) in ops:
-            return (
-                all(ev(x) for x in n.values)
-                if isinstance(n.op, ast.And)
-                else any(ev(x) for x in n.values)
-            )
-        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
-            return -ev(n.operand) if isinstance(n.op, ast.USub) else ev(n.operand)
-        raise ValueError("unsupported or unsafe constraint")
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, (ast.And, ast.Or)):
+            vals = [bool(ev(x)) for x in n.values]
+            return all(vals) if isinstance(n.op, ast.And) else any(vals)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd, ast.Not)):
+            val = ev(n.operand)
+            return not val if isinstance(n.op, ast.Not) else (+val if isinstance(n.op, ast.UAdd) else -val)
+        raise ValueError(f"unsupported or unsafe constraint node: {type(n).__name__}")
 
     return all(bool(ev(ast.parse(c["expression"], mode="eval"))) for c in constraints)
 
@@ -155,6 +162,10 @@ def main():
     cfg["use_catalog_fallback"] = args.use_catalog_fallback or cfg.get(
         "use_catalog_fallback", False
     )
+    db_file = Path("study.db")
+    if not args.resume and db_file.exists():
+        db_file.unlink(missing_ok=True)
+        Path("trials.jsonl").unlink(missing_ok=True)
     db = "sqlite:///study.db"
     sampler = optuna.samplers.TPESampler(seed=cfg["seed"], multivariate=True)
     study = optuna.create_study(
