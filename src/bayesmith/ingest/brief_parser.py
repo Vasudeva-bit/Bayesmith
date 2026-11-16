@@ -1,4 +1,4 @@
-"""Parse Markdown briefs with optional YAML profile blocks."""
+"""Parse Markdown briefs with optional YAML profile blocks and code integration."""
 
 from __future__ import annotations
 
@@ -8,7 +8,10 @@ from typing import Any
 
 import yaml
 
-from bayesmith.schemas.profile import ProblemProfile
+from bayesmith.ingest.code_scanner import scan_code
+from bayesmith.ingest.env import parse_env
+from bayesmith.ingest.notes import parse_notes
+from bayesmith.schemas.profile import HardwareContext, ProblemProfile
 
 
 def parse_brief(
@@ -24,6 +27,7 @@ def parse_brief(
         loaded = yaml.safe_load(block) or {}
         if isinstance(loaded, dict):
             data.update(loaded)
+
     sections: dict[str, str] = {}
     heading = None
     for line in text.splitlines():
@@ -32,15 +36,17 @@ def parse_brief(
             sections[heading] = ""
         elif heading:
             sections[heading] += line + "\n"
+
     if not data:
         problem_text = sections.get("problem", "") or text
         params = []
         # Parse simple prose declarations such as "P: integer 64..512 step 16 baseline 256".
-        for name, lo, hi, step in re.findall(
-            r"\b([A-Za-z_]\w*)\s*:\s*(?:stepped[_ -]?integer|integer)\s+(\d+)\s*\.\.\s*(\d+)(?:\s+step\s+(\d+))?",
+        for match in re.finditer(
+            r"\b([A-Za-z_]\w*)\s*:\s*(?:stepped[_ -]?integer|integer)\s+(\d+)\s*\.\.\s*(\d+)(?:\s+step\s+(\d+))?(?:\s+baseline\s+(\d+))?",
             problem_text,
             re.IGNORECASE,
         ):
+            name, lo, hi, step, base = match.groups()
             p: dict[str, Any] = {
                 "name": name,
                 "type": "stepped_integer" if step else "integer",
@@ -48,14 +54,20 @@ def parse_brief(
             }
             if step:
                 p["step"] = int(step)
+            if base:
+                p["baseline"] = int(base)
             params.append(p)
+
         data = {
             "problem": problem_text.strip().splitlines()[0][:200] or Path(path).stem,
             "parameters": params,
         }
+
     data.setdefault("problem", Path(path).stem)
+
     assumptions = list(data.get("assumptions_made", []))
     questions = list(data.get("open_questions", []))
+
     if not data.get("parameters"):
         assumptions.append(
             "No tunable parameters were parsed; define them in a YAML profile block."
@@ -63,22 +75,64 @@ def parse_brief(
         questions.append(
             "What parameter names, types, bounds, steps, and baseline values should be tuned?"
         )
-    data["assumptions_made"] = assumptions
-    data["open_questions"] = questions
-    if notes:
-        data["engineer_notes"] = [line.strip() for line in notes.splitlines() if line.strip()]
-    if env_path:
-        env = yaml.safe_load(Path(env_path).read_text(encoding="utf-8")) or {}
-        data["hardware_context"] = {
-            **data.get("hardware_context", {}),
-            **env.get("hardware_context", env),
-        }
-    if code_paths:
-        from bayesmith.ingest.code_scanner import scan_code
 
+    # Ingest engineer notes using parser module
+    parsed_notes = parse_notes(notes)
+    if parsed_notes:
+        data.setdefault("engineer_notes", []).extend(parsed_notes)
+
+    # Ingest environment facts using env parser
+    if env_path:
+        env_hw = parse_env(env_path)
+        existing_hw = HardwareContext.model_validate(data.get("hardware_context", {}))
+        # Merge, giving env_path precedence for specified hardware facts
+        merged_hw_data = existing_hw.model_dump(exclude_none=True)
+        merged_hw_data.update(env_hw.model_dump(exclude_none=True))
+        data["hardware_context"] = merged_hw_data
+
+    # Hardware cache topology guard: distinguish per-domain from aggregate L3
+    hw_raw = data.get("hardware_context", {})
+    if isinstance(hw_raw, dict):
+        l3_domain = hw_raw.get("l3_bytes_per_sharing_domain")
+        l3_agg = hw_raw.get("l3_aggregate_bytes")
+        num_domains = hw_raw.get("num_l3_domains")
+        if l3_agg and not l3_domain and num_domains:
+            derived_domain = l3_agg // num_domains
+            hw_raw["l3_bytes_per_sharing_domain"] = derived_domain
+            assumptions.append(
+                f"Derived per-domain L3 cache ({derived_domain} bytes) from aggregate ({l3_agg} bytes) divided by {num_domains} domains. Confirm with lscpu/CPUID."
+            )
+        elif l3_domain and l3_agg:
+            assumptions.append(
+                f"Using per-domain L3 ({l3_domain} bytes), not aggregate multi-domain L3 ({l3_agg} bytes), for cache footprint limits."
+            )
+
+    # Ingest code constants and resolve symbolic references
+    if code_paths:
         symbols = scan_code(code_paths)
         data.setdefault("environment_scope", []).append(
             f"Read-only code scan found {len(symbols)} constants."
         )
+        # Check if parameters have unresolved symbolic multiple_of or steps
+        for p in data.get("parameters", []):
+            if isinstance(p, dict):
+                # If step or multiple_of is missing or needs source_ref, look up matching symbol
+                p_name = p.get("name", "")
+                matching_keys = [
+                    f"GEMM_DEFAULT_{p_name.upper()}",
+                    f"GEMM_{p_name.upper()}",
+                    p_name.upper(),
+                ]
+                for k in matching_keys:
+                    if k in symbols and not p.get("source_ref"):
+                        p["source_ref"] = symbols[k]["source_ref"]
+                        if p.get("baseline") is None:
+                            p["baseline"] = symbols[k]["value"]
+                            p["provenance"] = "read-from-code"
+                        break
+
+    data["assumptions_made"] = assumptions
+    data["open_questions"] = questions
+
     profile = ProblemProfile.model_validate(data)
     return profile, text

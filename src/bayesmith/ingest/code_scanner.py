@@ -1,16 +1,38 @@
-"""Bounded read-only extraction of C/C++ and Python constants."""
+"""Bounded read-only extraction of C/C++ and Python constants and symbolic resolution."""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 MAX_FILE_BYTES = 1_000_000
-DENIED_PARTS = {".git", "node_modules", "vendor", "build", "dist"}
+DENIED_PARTS = {".git", "node_modules", "vendor", "build", "dist", ".venv"}
 
 
-def scan_code(paths: list[str], allowlist: list[str] | None = None) -> dict[str, dict[str, object]]:
-    found: dict[str, dict[str, object]] = {}
+def _parse_int_literal(val_str: str) -> int | None:
+    """Parse integer literal in decimal or hexadecimal."""
+    val_str = val_str.strip().rstrip("uUlL")
+    try:
+        if val_str.lower().startswith("0x"):
+            return int(val_str, 16)
+        if "*" in val_str:
+            # Simple compile-time product like (1024 * 1024)
+            parts = [int(p.strip().strip("()")) for p in val_str.split("*")]
+            product = 1
+            for p in parts:
+                product *= p
+            return product
+        return int(val_str)
+    except (ValueError, TypeError):
+        return None
+
+
+def scan_code(
+    paths: list[str], allowlist: list[str] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Scan code files for numeric constants, defines, and struct assignments with source references."""
+    found: dict[str, dict[str, Any]] = {}
     for raw in paths:
         path = Path(raw)
         files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()]
@@ -26,8 +48,17 @@ def scan_code(paths: list[str], allowlist: list[str] | None = None) -> dict[str,
             except OSError:
                 continue
             for number, line in enumerate(lines, 1):
-                match = re.match(r"\s*#\s*define\s+([A-Za-z_]\w*)\s+([-+]?\d+)\b", line)
-                py = re.match(r"\s*([A-Z][A-Z0-9_]*)\s*=\s*([-+]?\d+)\s*(?:#.*)?$", line)
+                # C/C++ #define NAME VALUE
+                match = re.match(
+                    r"\s*#\s*define\s+([A-Za-z_]\w*)\s+([(\s]*[-+]?(?:0x[0-9a-fA-F]+|\d+(?:\s*\*\s*\d+)?)[)\s]*)\b",
+                    line,
+                )
+                # Python UPPER_CASE = VALUE
+                py = re.match(
+                    r"\s*([A-Z][A-Z0-9_]*)\s*=\s*([-+]?(?:0x[0-9a-fA-F]+|\d+))\s*(?:#.*)?$",
+                    line,
+                )
+                # Struct assignment: struct.field = VALUE;
                 assignment = re.match(
                     r"\s*[A-Za-z_]\w*\s*\.\s*([A-Za-z_]\w*)\s*=\s*([-+]?\d+)\s*;",
                     line,
@@ -35,5 +66,20 @@ def scan_code(paths: list[str], allowlist: list[str] | None = None) -> dict[str,
                 m = match or py or assignment
                 if m:
                     symbol = m.group(1).upper() if m is assignment else m.group(1)
-                    found[symbol] = {"value": int(m.group(2)), "source_ref": f"{file}:{number}"}
+                    parsed_val = _parse_int_literal(m.group(2))
+                    if parsed_val is not None:
+                        found[symbol] = {
+                            "value": parsed_val,
+                            "source_ref": f"{file}:{number}",
+                        }
     return found
+
+
+def resolve_symbolic_expression(
+    expr: str, symbols: dict[str, dict[str, Any]]
+) -> tuple[int | None, str | None]:
+    """Resolve a symbolic reference such as 'multiple of GEMM_UNROLL_M' into a concrete value and source."""
+    for symbol, info in symbols.items():
+        if re.search(rf"\b{re.escape(symbol)}\b", expr, re.IGNORECASE):
+            return int(info["value"]), str(info["source_ref"])
+    return None, None
