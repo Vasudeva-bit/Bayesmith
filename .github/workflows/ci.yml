@@ -15,3 +15,4 @@ jobs:
       - run: ruff check src tests
       - run: mypy src/bayesmith
       - run: pytest
+      - run: bayesmith rules lint

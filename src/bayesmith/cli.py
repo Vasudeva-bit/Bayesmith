@@ -11,6 +11,7 @@ from pathlib import Path
 
 import typer
 import yaml
+from pydantic import ValidationError
 from rich.console import Console
 from rich.pretty import Pretty
 
@@ -18,6 +19,7 @@ from bayesmith.backends.introspection import inspect_backend
 from bayesmith.codegen.generator import generate
 from bayesmith.ingest.brief_parser import parse_brief
 from bayesmith.ingest.code_scanner import scan_code
+from bayesmith.schemas.catalog import Catalog
 
 app = typer.Typer(help="Generate auditable Bayesian optimization harnesses.", no_args_is_help=True)
 rules_app = typer.Typer(help="Inspect and lint the method catalog.")
@@ -38,6 +40,9 @@ def generate_command(
     planner: str = typer.Option("rule-only", "--planner"),
     research: bool = typer.Option(False, "--research"),
     local_only: bool = typer.Option(False, "--local-only"),
+    interactive: bool = typer.Option(
+        False, "--interactive", "-i", help="Prompt engineer to resolve open questions before generation."
+    ),
 ) -> None:
     """Generate PLAN.md, provenance, config, and a standalone harness."""
     if backend not in {"auto", "optuna", "botorch", "smac3"}:
@@ -58,6 +63,17 @@ def generate_command(
         notes.read_text() if notes else None,
         str(env) if env else None,
     )
+    if interactive and profile.open_questions:
+        console.print("[bold cyan]Interactive Clarification Mode[/bold cyan]")
+        answered = []
+        for q in list(profile.open_questions):
+            ans = typer.prompt(f"[Clarification] {q}\nYour answer (leave empty to skip)", default="")
+            if ans.strip():
+                profile.assumptions_made.append(f"Confirmed by engineer: {q} -> {ans.strip()}")
+                answered.append(q)
+        for q in answered:
+            profile.open_questions.remove(q)
+
     inputs = (
         [str(brief), *map(str, code)]
         + ([str(notes)] if notes else [])
@@ -140,41 +156,13 @@ def check_harness(directory: Path) -> None:
 @rules_app.command("lint")
 def rules_lint() -> None:
     root = Path(__file__).parent / "catalog"
-    methods = yaml.safe_load((root / "methods.yaml").read_text())["methods"]
-    refs = yaml.safe_load((root / "bibliography.yaml").read_text())["references"]
-    rules = yaml.safe_load((root / "rules.yaml").read_text())["rules"]
-    errors = []
-    rule_ids = {rule.get("rule_id") for rule in rules}
-    for method_id, method in methods.items():
-        if (
-            not method.get("category")
-            or not method.get("status")
-            or not method.get("citation_keys")
-            or not method.get("rule_ids")
-        ):
-            errors.append(f"{method_id}: missing category/status/citation/rule ID")
-        for key in method.get("citation_keys", []):
-            if key not in refs:
-                errors.append(f"{method_id}: unknown citation {key}")
-        for rule_id in method.get("rule_ids", []):
-            if rule_id not in rule_ids:
-                errors.append(f"{method_id}: unknown rule ID {rule_id}")
-    seen_rules: set[str] = set()
-    for rule in rules:
-        if rule["rule_id"] in seen_rules:
-            errors.append(f"duplicate rule ID: {rule['rule_id']}")
-        seen_rules.add(rule["rule_id"])
-        if rule["recommend_method_id"] not in methods:
-            errors.append(f"{rule['rule_id']}: dangling method")
-        for key in rule.get("citation_keys", []):
-            if key not in refs:
-                errors.append(f"{rule['rule_id']}: unknown citation {key}")
-        if not rule.get("rationale") or not rule.get("status"):
-            errors.append(f"{rule['rule_id']}: missing rationale/status")
-        if rule.get("status") not in {"established", "heuristic", "hypothesis"}:
-            errors.append(f"{rule['rule_id']}: invalid evidence status")
-    if errors:
-        console.print("\n".join(errors), style="red")
+    methods = yaml.safe_load((root / "methods.yaml").read_text(encoding="utf-8"))["methods"]
+    refs = yaml.safe_load((root / "bibliography.yaml").read_text(encoding="utf-8"))["references"]
+    rules = yaml.safe_load((root / "rules.yaml").read_text(encoding="utf-8"))["rules"]
+    try:
+        Catalog.model_validate({"methods": methods, "rules": rules, "references": refs})
+    except (ValidationError, ValueError) as exc:
+        console.print(f"Catalog validation failed:\n{exc}", style="red")
         raise typer.Exit(1)
     console.print(
         f"Catalog valid: {len(methods)} methods, {len(rules)} rules, {len(refs)} references.",
