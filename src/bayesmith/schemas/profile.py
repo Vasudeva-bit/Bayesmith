@@ -99,21 +99,13 @@ class ProblemProfile(StrictModel):
 
     @model_validator(mode="after")
     def validate_constraints(self) -> ProblemProfile:
-        names = {parameter.name for parameter in self.parameters}
-        names.update(
-            key.upper()
-            for key, value in self.hardware_context.model_dump(exclude_none=True).items()
-            if isinstance(value, (int, float, bool))
+        namespace = build_constraint_namespace(
+            self,
+            {p.name: (p.baseline if p.baseline is not None else 1) for p in self.parameters},
         )
-        names.update(
-            key
-            for key, value in self.hardware_context.extra.items()
-            if isinstance(value, (int, float, bool))
-        )
-        placeholders = {name: 1 for name in names}
         for constraint in self.pre_eval_constraints:
             try:
-                safe_expression(constraint.expression, placeholders)
+                safe_expression(constraint.expression, namespace)
             except (SyntaxError, TypeError, ValueError) as exc:
                 raise ValueError(f"unsafe/invalid constraint {constraint.name!r}: {exc}") from exc
         return self
@@ -141,6 +133,30 @@ _CMP = {
 }
 
 
+def build_constraint_namespace(
+    profile: ProblemProfile,
+    params: dict[str, Any],
+    environment: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Construct a unified namespace for constraint evaluation with both raw and uppercase keys."""
+    values: dict[str, Any] = {}
+    for key, value in profile.hardware_context.model_dump(exclude_none=True).items():
+        if isinstance(value, (int, float, bool)):
+            values[key] = value
+            values[key.upper()] = value
+    for key, value in profile.hardware_context.extra.items():
+        if isinstance(value, (int, float, bool)):
+            values[key] = value
+            values[key.upper()] = value
+    if environment:
+        for key, value in environment.items():
+            values[key] = value
+            if isinstance(key, str):
+                values[key.upper()] = value
+    values.update(params)
+    return values
+
+
 def safe_expression(expression: str, values: dict[str, Any]) -> bool:
     """Evaluate a deliberately small arithmetic/boolean expression; Python eval is never used."""
     tree = ast.parse(expression, mode="eval")
@@ -150,8 +166,10 @@ def safe_expression(expression: str, values: dict[str, Any]) -> bool:
             return visit(node.body)
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, bool)):
             return node.value
-        if isinstance(node, ast.Name) and node.id in values:
-            return values[node.id]
+        if isinstance(node, ast.Name):
+            if node.id in values:
+                return values[node.id]
+            raise ValueError(f"unknown variable in expression: {node.id}")
         if isinstance(node, ast.BinOp) and type(node.op) in _BIN:
             return _BIN[type(node.op)](visit(node.left), visit(node.right))
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
@@ -182,5 +200,5 @@ def safe_expression(expression: str, values: dict[str, Any]) -> bool:
 def constraints_pass(
     profile: ProblemProfile, params: dict[str, Any], environment: dict[str, Any] | None = None
 ) -> bool:
-    values = {**(environment or {}), **params}
+    values = build_constraint_namespace(profile, params, environment)
     return all(safe_expression(c.expression, values) for c in profile.pre_eval_constraints)
