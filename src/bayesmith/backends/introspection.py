@@ -1,22 +1,30 @@
-"""Isolated subprocess checks for optional backend availability."""
+"""Isolated subprocess checks for backend availability and component verification."""
 
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import subprocess
 import sys
 from typing import Any
 
 
 def inspect_backend(name: str, timeout: float = 5.0) -> dict[str, Any]:
+    """Inspect whether a backend package is installed, its version, and basic instantiation."""
     packages = {"optuna": "optuna", "botorch": "botorch", "smac3": "smac"}
-    package = packages[name]
+    package = packages.get(name, name)
     try:
         version = importlib.metadata.version(package)
     except importlib.metadata.PackageNotFoundError:
-        return {"installed": False, "package": package}
+        return {"installed": False, "package": package, "version": None}
+
     script = (
-        "import importlib,inspect,json; m=importlib.import_module('optuna.samplers'); c=getattr(m,'TPESampler'); s=c(seed=2026,multivariate=True); print(json.dumps({'callable': callable(c), 'instantiated': s is not None, 'signature': str(inspect.signature(c))}))"
+        "import importlib, inspect, json\n"
+        "m = importlib.import_module('optuna.samplers')\n"
+        "c = getattr(m, 'TPESampler')\n"
+        "s = c(seed=2026, multivariate=True)\n"
+        "print(json.dumps({'callable': callable(c), 'instantiated': s is not None, "
+        "'signature': str(inspect.signature(c))}))\n"
         if name == "optuna"
         else "import importlib; importlib.import_module('botorch')"
         if name == "botorch"
@@ -47,9 +55,119 @@ def inspect_backend(name: str, timeout: float = 5.0) -> dict[str, Any]:
         }
 
 
+def verify_component(
+    module_path: str,
+    callable_name: str,
+    kwargs: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Verify a component by importing its module, inspecting its callable, and verifying kwargs.
+
+    Runs inside an isolated subprocess with a strict timeout to guarantee process isolation.
+    """
+    kwargs_json = json.dumps(kwargs or {})
+    script = f"""
+import importlib
+import inspect
+import json
+import sys
+
+module_name = {module_path!r}
+callable_name = {callable_name!r}
+expected_kwargs = json.loads({kwargs_json!r})
+
+result = {{
+    "verified": False,
+    "callable_found": False,
+    "kwargs_valid": False,
+    "has_var_kwargs": False,
+    "instantiated": False,
+    "error": None,
+}}
+
+try:
+    mod = importlib.import_module(module_name)
+    if not hasattr(mod, callable_name):
+        result["error"] = f"module '{{module_name}}' has no attribute '{{callable_name}}'"
+        print(json.dumps(result))
+        sys.exit(0)
+
+    target = getattr(mod, callable_name)
+    result["callable_found"] = callable(target)
+    if not callable(target):
+        result["error"] = f"'{{callable_name}}' is not callable"
+        print(json.dumps(result))
+        sys.exit(0)
+
+    sig = inspect.signature(target)
+    param_names = set(sig.parameters.keys())
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    result["has_var_kwargs"] = has_var_kw
+
+    invalid_kwargs = [k for k in expected_kwargs if k not in param_names and not has_var_kw]
+    if invalid_kwargs:
+        result["error"] = f"invalid kwargs for {{callable_name}}: {{invalid_kwargs}}"
+        print(json.dumps(result))
+        sys.exit(0)
+
+    result["kwargs_valid"] = True
+
+    # Attempt dry-run instantiation if inspectable arguments permit
+    try:
+        # Filter kwargs to only those accepted or pass all if var_kwargs
+        bound_kwargs = {{k: v for k, v in expected_kwargs.items() if k in param_names or has_var_kw}}
+        instance = target(**bound_kwargs)
+        result["instantiated"] = instance is not None
+    except Exception as exc:
+        result["instantiated"] = False
+        result["instantiation_note"] = str(exc)
+
+    result["verified"] = True
+except Exception as exc:
+    result["error"] = str(exc)
+
+print(json.dumps(result))
+"""
+    try:
+        run = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if run.returncode == 0 and run.stdout.strip():
+            try:
+                data = json.loads(run.stdout.strip().splitlines()[-1])
+                if isinstance(data, dict):
+                    return data
+            except json.JSONDecodeError:
+                pass
+        return {
+            "verified": False,
+            "callable_found": False,
+            "kwargs_valid": False,
+            "has_var_kwargs": False,
+            "instantiated": False,
+            "error": run.stderr.strip()[:1000] or "introspection process failed",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "verified": False,
+            "callable_found": False,
+            "kwargs_valid": False,
+            "has_var_kwargs": False,
+            "instantiated": False,
+            "error": "introspection timeout exceeded",
+        }
+
+
 def choose_backend(requested: str) -> tuple[str, dict[str, Any]]:
-    # Only Optuna has a runnable adapter in v1. Importing another framework is
-    # not enough to claim Bayesmith can generate its harness correctly.
+    """Choose optimization backend based on requested backend and introspection results.
+
+    Only Optuna has a complete runnable adapter in v1. Requesting an unimplemented
+    backend logs an explicit fallback note and selects optuna with fallback provenance.
+    """
     results: dict[str, Any] = {"optuna": inspect_backend("optuna")}
     if requested in {"botorch", "smac3"}:
         results[requested] = inspect_backend(requested)
