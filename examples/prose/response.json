@@ -1,0 +1,12 @@
+{
+  "parameters": [
+    {"name": "workers", "type": "integer", "bounds": [1, 16], "baseline": 4},
+    {"name": "depth", "type": "stepped_integer", "bounds": [8, 128], "step": 8, "baseline": 32}
+  ],
+  "objectives": [{"name": "p95_ms", "direction": "minimize"}],
+  "pre_eval_constraints": [{"name": "slots", "expression": "depth >= 2 * workers"}],
+  "landscape": "cliff_like_discrete",
+  "budget_trials": 12,
+  "assumptions_made": ["Latency may jump when workers contend for CPU."],
+  "open_questions": ["Which trace and output equivalence check should the benchmark use?"]
+}
