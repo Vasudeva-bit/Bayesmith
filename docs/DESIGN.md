@@ -1,37 +1,62 @@
-# Bayesmith v1 design
+# Bayesmith 1.0 design
 
-Bayesmith is a generator. Its runtime output is a standalone directory containing the machine-readable profile, safe configuration, recommendation audit, provenance, and an evaluator / study / verification harness. The core path is offline and uses deterministic rules; optional frameworks are only introspected in short-lived subprocesses.
+## Generation
 
-## Data and ingestion
+The CLI parses a Markdown brief with optional YAML, read-only source constants,
+notes and environment facts. A validated ProblemProfile records assumptions and
+open questions. Missing parameters yield a draft. The optional model receives the
+reviewed brief and notes, returns a restricted JSON proposal, and fills absent
+fields before local constant resolution. Explicit profile fields win. Model
+parameter provenance is marked LLM-assumed. The API key is read from the environment
+for a confirmed request. Provenance records request and response hashes where
+applicable. Review the bundle before sharing as it can contain paths and notes.
 
-`ProblemProfile` is a Pydantic v2 model (`schema_version: 1.0`, extra keys forbidden). It models parameter bounds and provenance, analytical constraints, objective direction and aggregation, landscape/noise/budget, failure behavior, workload and validity scope, cache topology, assumptions, and open questions. Markdown accepts a fenced YAML profile. Missing parameters are retained as an explicit assumption and question. `--code` scans read-only files up to 1 MB each, skips common generated/vendor trees, and extracts numeric C preprocessor and Python uppercase constants with file/line provenance.
+## Decisions
 
-Constraints are parsed using Python's AST and evaluated only for a small whitelist of arithmetic, comparisons, boolean operators, names, and numeric literals. There is no `eval`. Inputs that are syntactically valid Python but outside this whitelist fail closed.
+The versioned catalog separates method bindings, citations, rules and evidence
+status. Run `bayesmith rules lint` for consistency checks. Introspection in a
+short-lived Python process checks live signatures and constructs sampler classes.
+An unusable GP binding falls back to TPE. An unusable required binding stops generation.
+Without Optuna installed, generation emits a warning and the runner requires installation.
 
-## Planning and catalog
+Optuna 5.0.0 is the runnable backend. A smooth numeric profile of one to ten
+dimensions selects GPSampler with its built-in Matérn 5/2 ARD kernel and log expected
+improvement. Other profiles use multivariate TPE. The dimensional cutoff is a
+heuristic. Startup observations include the baseline. The target is the minimum
+of ten, dimensions plus two and one third of the budget rounded down, with a
+floor of one. Infeasible proposals and failures can leave too few observations
+for model-guided sampling. Increase the budget or tighten the search space.
 
-Catalog YAML separates method metadata, rules, citations, and capability bindings. `bayesmith rules lint` validates the catalog using a strict Pydantic v2 schema that checks references, categories, evidence status, and bidirectional rule-method cross-references. The rule engine is data-driven, evaluating predicate expressions over the `ProblemProfile` and backend capability matrix. The current rules prefer baseline-first and Optuna TPE for discrete spaces, pre-evaluation filtering for known constraints, and labeled direction-aware imputation when failures exist. Planned component bindings undergo live introspection in an isolated subprocess before code emission; failures gracefully fallback to Tier-1 catalog defaults with auditable warnings.
+## Evaluation
 
-Rule-only is the default implemented planner. Interactive clarification is provided via `bayesmith generate --interactive`, allowing the engineer to resolve open questions and capture assumptions before generation. LLM providers and live research providers are intentionally not wired in this first implementation: there is no secret-bearing or hosted-egress path to surprise the user. CLI options are accepted only where a safe behavior exists; `--planner llm` exits with a clear message. Future provider work must show the outbound payload and support redaction / allowlists.
+The generated runner asks for one point at a time, enqueuing the baseline first.
+Optuna records actual parameter values, including stepped integers. The generator
+and runner share the same limited numeric expression language. Known-invalid
+points skip execution. The evaluator and its child commands share a process group
+so the runner can terminate them at the trial deadline on POSIX. Commands use
+argument arrays, optional taskset affinity, child-only nice and build job hints.
+Users must isolate their source copies and respect job limits in custom scripts.
+A build writes a temporary executable, published on success under a hash of
+parameters, evaluator settings, build jobs and declared source contents. Use a
+fresh bundle after changing the compiler or undeclared dependencies.
 
-## Backend policy
+The benchmark supplies one correctness-checked scalar per invocation. After
+warmup, the median is used. Failures retain their status. Before any success
+they are excluded from training. Subsequently the optimizer receives the worst
+valid result shifted in the unfavorable direction by 15% of the larger of observed
+range, 1% of the absolute worst value and 1e-12. This is an unvalidated heuristic.
+A feasibility classifier could model failures separately in a future adapter.
 
-Optuna is the v1 implemented backend, with an extensible `BackendAdapter` architecture in `backends/base.py`. BoTorch and SMAC3 can be inspected if installed, but the generated study adapter currently uses Optuna. Automatic selection never claims a backend is operational merely because import succeeds. See ADR 0001 and ADR 0002. The generated Optuna TPE sampler is seeded and configured explicitly; no assumed GP kernel is used. Optional extras pin or bound dependencies independently.
+## Results and limits
 
-## Generated evaluation contract
+The SQLite study and JSONL records belong together. The runner refuses accidental
+overwrites and inconsistent resumes. Resume may change the proposal sequence.
+The trial budget counts all proposals. Wall time applies per invocation and the
+runner checks the deadline between optimizer calls. Reports exclude imputed and
+failed records. The illustrative bootstrap resamples observed gains relative to a
+fixed baseline. Different sampled configurations cannot establish significance
+for the selected winner. Fresh paired measurements are planned.
 
-The study process writes one JSON trial request and invokes `evaluator.py` in a new process session. It records one JSON result per line in `trials.jsonl`, includes UPPER_SNAKE statuses (`OK`, `BUILD_FAIL`, `SEGFAULT`, `TIMEOUT`, `CORRECTNESS_FAIL`, `CONSTRAINT_VIOLATION`), isolates target execution, and applies a finite timeout with process group termination. Evaluator supports warmup runs, repeated executions with median robust aggregation, build caching keyed by parameter hashes (`build_cache/<hash>/`), and optional CPU affinity pinning via `taskset`.
-
-Analytical constraints are checked before evaluator invocation. The exact baseline remains trial zero even if invalid. Failed black-box evaluations are labeled and imputed only for optimizer continuity; imputed points are excluded from best valid reporting. The imputation is a heuristic. Generated `verify.py` performs empirical 95% bootstrap confidence interval calculation and computes the minimum attainable p-value for paired interleaved verification rounds.
-
-## Safety and provenance
-
-Generated budgets are finite and capped, build parallelism defaults to four, and nice defaults to ten. The harness does not edit or build a host source tree. It records input hashes, platform/Python, selected backend introspection, rule firings, and generation timestamp. Credentials are not read or emitted. The `--local-only` switch is a no-op guard in the rule-only build because no network-capable provider exists.
-
-## Open implementation questions
-
-- Implement mature source-copy/build-cache strategies and process-group termination on all supported platforms.
-- Add fully tested BoTorch ask/tell, discrete acquisition optimization, explicit kernel construction, and supported feasibility modeling before advertising it as a runnable backend.
-- Improve natural-language parameter extraction and resolve symbolic code references into parameter metadata; YAML remains the authoritative profile today.
-- Add real ABBA/BAAB verification, paired tests, held-out workload support, and per-shape regression reporting.
-- Validate method references against versioned live docs during release review and broaden citation coverage before claiming a complete research survey.
+See [backend policy](adr/0001-backend-selection-and-tier-policy.md),
+[introspection](adr/0002-schema-validation-and-component-introspection.md) and
+[standalone modules](adr/0003-standalone-python.md).

@@ -1,16 +1,24 @@
-# Roadmap
+# Bayesmith roadmap
 
-Items are planned or under consideration, not commitments.
+## 1.0 — engineer-directed experiments
 
-1. **Planned:** automatic host-code tuning-scope discovery, with payoff/tractability ranking and safety classification.
-2. **Shipped in v1:** interactive clarification (`bayesmith generate --interactive`) to directly resolve open questions and record engineer assumptions before harness generation. Dialogic multi-turn clarification planned for future releases.
-3. **Planned:** safe run mode with sandboxing, resource caps, noise probing, initial surrogate checks, and automated interleaved verification loops.
-4. **Under consideration:** evidence-backed patch/PR generation under strict allowlisted paths and unchanged-dependency policy.
-5. **Planned:** runnable BoTorch and SMAC3 adapters with discrete candidate optimization and feasibility classifiers; more backends, multi-fidelity, multi-objective, and contextual tuning.
-6. **Under consideration:** domain packs for HPC libraries, GPU kernels, collectives, MD/PDE, databases, compiler flags, and LLM serving.
-7. **Planned:** meta-benchmark suite comparing rule-selected methods with strong simple baselines.
-8. **Planned:** community rule packs and reviewed citation promotion.
-9. **Under consideration:** MCP and IDE-agent integration.
-10. **Under consideration:** other community priorities.
+The engineer specifies a tuning scope. Bayesmith generates an auditable Optuna
+bundle offline or with optional model assistance. The engineer reviews, runs
+and validates it. The report summarizes recorded observations. Independent
+confirmation remains the engineer’s responsibility.
 
-Also implemented in v1: robust empirical bootstrap statistical verification with minimum attainable p-value reporting (`verify.py`); process-group-isolated evaluation contract with robust median statistics and build caching (`evaluator.py`); data-driven rule engine and Pydantic catalog validation (`bayesmith rules lint`); and symbolic constant resolution distinguishing per-domain from aggregate cache topologies.
+## 2.0 — proposed autonomous workflow
+
+- Discover and rank tunable scopes in a host project, including safety and cost estimates.
+- Ask follow-up questions and obtain approval for the proposed experiment.
+- Run isolated studies within an explicit resource budget, probe noise and recover interrupted work.
+- Perform fresh interleaved ABBA/BAAB baseline and candidate measurements,
+  paired analysis and held-out workload regression checks.
+- Prepare evidence-backed patches for engineer review.
+
+## Research and contributions
+
+Compare planner recommendations against strong baselines on shared workloads.
+Explore more kernels, acquisition functions, feasibility models, BoTorch and
+SMAC adapters, multi-objective and multi-fidelity studies. Community rule packs,
+domain examples and IDE integration are welcome proposals.

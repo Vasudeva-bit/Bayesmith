@@ -1,20 +1,85 @@
-# Bayesmith
+# Bayesmith 1.0
 
-Bayesmith turns an engineer's tuning brief into a reviewable Bayesian optimization harness bundle: a profile, cited recommendation plan, safe run configuration, evaluator boundary, resumable study, verification report, and input provenance. Version 1 generates the harness; the engineer runs it. Its core planner is offline and rule-only.
+Turn an engineer’s tuning brief into a standalone Bayesian optimization experiment.
+You specify what can change, what counts as correct, and what to measure.
+Bayesmith generates a plan with citations, an editable configuration, a resumable
+Optuna study, an evaluator and a report script. You review and run them.
 
-## Quickstart
+**Start offline.** Python 3.10+ on Linux or WSL is the target. From this checkout,
+use a fresh virtual environment.
 
 ```sh
+python -m venv .venv
+. .venv/bin/activate
 python -m pip install -e '.[optuna]'
+bayesmith --version
+bayesmith example list
 bayesmith validate-brief --brief examples/openblas_gemm_pqr/brief.md
 bayesmith generate --brief examples/openblas_gemm_pqr/brief.md \
-  --code examples/openblas_gemm_pqr/fixtures --backend optuna --out ./gemm-harness
-cd gemm-harness
-python run_study.py --mode synthetic
-python verify.py --mode synthetic
+  --code examples/openblas_gemm_pqr/fixtures --out ./gemm-harness
+cat gemm-harness/PLAN.md
+bayesmith check-harness gemm-harness
 ```
 
-The OpenBLAS brief records the merged PR's reported result table exactly as published. Those numbers are historical context, not an expected outcome. Its search bounds and cache expression are explicitly illustrative; check the exact source revision, precision, core type, kernel limits, buffer/stack invariants, compiler and machine before any real evaluation. The fixture source is a small scanner demonstration, not upstream OpenBLAS source.
+The smoke check runs synthetic trials in a temporary copy. To keep synthetic results,
+run `python run_study.py --mode synthetic` and `python verify.py --mode synthetic`
+from a dedicated bundle. Give each study its own directory.
+
+## Talk demo with a real compiler
+
+After the quickstart, use GCC to benchmark the bundled blocked matrix multiply.
+The example helper copies the C source into the fresh harness and configures eight
+proposals. Review its commands before running.
+
+```sh
+python examples/openblas_gemm_pqr/configure_demo.py gemm-harness
+cd gemm-harness
+cat config.yaml
+python run_study.py --mode real
+python verify.py --mode real
+cat VERIFICATION_REPORT.md
+```
+
+Show the P/Q/R baseline and cache constraint in `PLAN.md`, then compare rejected
+proposals in `trials.jsonl` with the compiled binaries under `build_cache/`.
+Each timed run checks every output element. The report shows the best **observed**
+valid configuration. Independent repeats and held-out shapes are still needed.
+
+This small single-precision C kernel is independent of OpenBLAS. The example’s
+historical PR table describes its authors’ setup. The fixtures, bounds, and panel
+limit are illustrative. Confirm precision, buffer limits, topology and correctness
+before adapting them to a library.
+
+## Optional language model input
+
+A model can translate prose into parameter ranges, a scalar objective, constraints,
+landscape, trial budget and questions. The CLI validates the response. Explicit YAML
+fields take precedence. The model cannot provide executable code or select arbitrary
+framework imports. The harness runs without API access.
+
+For a talk without network access, try the included prose and example model response.
+Use the exported prompt with your preferred model to replace the sample JSON.
+
+```sh
+bayesmith prompt --brief examples/prose/brief.md > prompt.txt
+bayesmith generate --brief examples/prose/brief.md --planner llm --local-only \
+  --llm-json examples/prose/response.json --out ./prose-study
+bayesmith check-harness ./prose-study
+```
+
+For a live OpenAI-compatible Chat Completions endpoint, install the optional client
+and set `MODEL`, `CHAT_URL` (full endpoint URL), and, if required, `BAYESMITH_API_KEY`
+in your environment. Use a trusted provider. Review the complete request before
+confirming. Only the brief, optional notes, instructions, schema and model name go
+in the body. Remove sensitive material from those files first. The client accepts
+HTTPS or loopback HTTP, disables redirects, and sends the key as a bearer token.
+`--local-only` blocks API calls.
+
+```sh
+python -m pip install -e '.[optuna,llm]'
+bayesmith generate --brief examples/prose/brief.md --planner llm \
+  --model "$MODEL" --endpoint "$CHAT_URL" --out ./api-study
+```
 
 ## Brief format
 
@@ -36,17 +101,35 @@ Input code is read-only. Numeric constants are scanned from files up to 1 MB, wi
 
 ## What the planner chooses
 
-Bayesmith prefers its cited Tier-1 catalog. The v1 runnable harness uses a seeded Optuna TPE sampler for mixed/discrete spaces, includes the exact baseline as trial 0, checks known analytical constraints before evaluator launch, and records labeled black-box failures. If needed to continue optimization, failures get direction-aware conservative imputation, marked heuristic and excluded from best-result reporting. No custom optimization mathematics is generated. There is no runnable BoTorch or SMAC adapter yet; these packages are inspection targets only. Tier-2 outside-catalog selection is not enabled until live introspection, docs provenance, and a tested fallback adapter are available.
+The default TPE sampler handles mixed or stepped spaces using density estimates.
+For a smooth, purely numeric space with up to ten dimensions, Bayesmith recommends
+Optuna GPSampler with its native Matérn 5/2 ARD kernel and log expected improvement.
+Install `.[gp]` for that path or pass `--use-catalog-fallback` to the generated runner
+to use TPE. The cutoff and startup count are heuristics. Bayesmith cannot guarantee
+the fewest trials or identify the best kernel without experimental evidence.
+The budget counts proposals including rejected configurations. Only one scalar
+objective and sequential trials are supported. A brief without parameters produces
+a draft with open questions.
 
 The method catalog distinguishes `established`, `heuristic`, and `hypothesis`; `bayesmith rules lint` checks reference and rationale integrity. Read [docs/DESIGN.md](docs/DESIGN.md) and [ADR 0001](docs/adr/0001-backend-selection-and-tier-policy.md) for implementation boundaries.
 
 ## Generated bundle and safety
 
-`PLAN.md`, `provenance.json`, and `config.yaml` make recommendations and assumptions reviewable. Generated defaults cap trial count at 10,000, wall time and per-trial time are finite, build parallelism is at most four, and `nice` defaults to 10. The evaluator runs in a separate process and records UPPER_SNAKE statuses. The generic real runner requires a user-supplied command and does not build or edit a host tree. The engineer must configure an isolated source copy/worktree, correctness checks, build cache, workload suite, and clean final verification before using real mode.
+`PLAN.md`, `provenance.json`, and `config.yaml` make recommendations and assumptions reviewable. The runner
+checks analytical constraints before any build, including the baseline. It records
+failures and excludes imputed results from comparisons. Real benchmarks supply the
+scalar and correctness check. See the generated README for argument placeholders,
+parameter mappings, caching, and how to increase the budget with `--resume`.
+Run only trusted bundles and commands inside an isolated workspace. Subprocesses
+inherit your permissions. The timeout and job settings do not provide sandboxing.
 
-Synthetic mode is for wiring checks. `verify.py` labels its synthetic interval illustrative; it is not a valid performance significance test. Real ABBA/BAAB paired verification is an open implementation item. Runtime harness code has no LLM dependency. `--planner llm` is currently rejected; no network research provider is enabled, so API secrets are neither read nor sent. `--local-only` is accepted as a safety switch.
+`verify.py` summarizes the trial log. Its bootstrap describes the mean across
+observations. It cannot demonstrate a significant improvement for the selected
+winner. Paired verification and automated discovery are on the [roadmap](ROADMAP.md).
 
 ## Examples
+
+- `examples/prose/` contains a worker-pool brief and illustrative offline JSON response.
 
 - `examples/openblas_gemm_pqr/`: OpenBLAS P/Q/R brief, source fixtures and two evaluator-mode sketches.
 - `examples/synthetic_noisy_cliff/`: stepped noisy cliff profile.
@@ -75,7 +158,7 @@ Bayesmith's intended emphasis is systems/HPC tuning inputs with build-parameteri
 
 ## Future features
 
-See [ROADMAP.md](ROADMAP.md) for planned or under-consideration work: code scope discovery, clarification dialogue, safe run mode and noise probing, evidence-backed patch generation, additional backends and optimization regimes, domain packs, meta-benchmarks, reviewed community rule packs, and IDE/MCP integration.
+See [ROADMAP.md](ROADMAP.md) for planned or under-consideration work: code scope discovery, multi-turn clarification, safe run mode and noise probing, evidence-backed patch generation, additional backends and optimization regimes, domain packs, meta-benchmarks, reviewed community rule packs, and IDE/MCP integration.
 
 ## Contributing, testing and sponsorship
 

@@ -8,6 +8,8 @@ Implement Optuna as the only runnable backend adapter. Keep BoTorch and SMAC3 as
 
 ## Context
 
+For smooth numeric profiles, the optional Optuna GPSampler supplies a native GP and acquisition function. TPE remains the fallback.
+
 The flagship OpenBLAS search is low-dimensional but stepped/discrete, expensive to build, and has invalid/failure regions. Optuna TPE is a direct fit to mixed/discrete suggestions and supports persistent studies. BoTorch offers richer GP and acquisition control but requires a separately tested tensor path and discrete candidate filtering. Shipping a partial BoTorch integration would overstate support. SMAC's categorical/mixed support is attractive but also needs a maintained, tested adapter.
 
 ## Consequences
