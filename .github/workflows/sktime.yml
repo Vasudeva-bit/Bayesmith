@@ -1,0 +1,29 @@
+name: sktime forecasting example
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install '.[optuna]' -r examples/sktime_airline/requirements.txt
+      - run: bash examples/sktime_airline/run.sh
+      - name: Verify real evaluations and report held-out error
+        run: python tests/check_sktime.py outputs/sktime-airline >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sktime-airline
+          path: |
+            outputs/sktime-airline/PLAN.md
+            outputs/sktime-airline/VERIFICATION_REPORT.md
+            outputs/sktime-airline/holdout.json
+            outputs/sktime-airline/results.json
+            outputs/sktime-airline/trials.jsonl
+            outputs/sktime-airline/config.yaml
+            outputs/sktime-airline/provenance.json
+          if-no-files-found: error

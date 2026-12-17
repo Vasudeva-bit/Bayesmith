@@ -22,26 +22,87 @@ bayesmith check-harness outputs/gemm-harness
 ```
 
 The repository ignores `outputs/`. Keep each study in its own directory there.
-If you already generated the harness, skip generation and reuse that directory.
+Generated bundles are standalone snapshots. Generate into a new directory after
+upgrading Bayesmith to use new runner features. Keep existing studies intact.
 
 The smoke check runs up to five synthetic trials in a temporary copy. Repeating
 it starts over. To keep results and run up to 200 total proposals, use the
-following commands from the repository root. The edit changes only the top-level
-trial budget. The fixed hard cap stays in place.
+following commands from the repository root. The fixed hard cap stays in place.
 
 ```sh
 (
   cd outputs/gemm-harness &&
-  sed -i 's/^budget_trials: 80$/budget_trials: 200/' config.yaml &&
-  python run_study.py --mode synthetic --resume &&
+  python run_study.py --mode synthetic --budget 200 --resume &&
   python verify.py --mode synthetic &&
   cat VERIFICATION_REPORT.md
 )
 ```
 
-For additional trials, increase `budget_trials` again and rerun the study with
-`--resume`. Rejected proposals count toward the budget. A synthetic score gain
+Use a higher `--budget` with `--resume` to extend a study. This overrides the total
+for one invocation. Invalid and duplicate proposals count toward the budget but skip
+evaluation. After a skip the runner tries to find a fresh feasible point. A synthetic score gain
 demonstrates the search process and says nothing about actual GEMM throughput.
+
+## Tune a real Python library with sktime
+
+The [airline example](examples/sktime_airline/) tunes forecast accuracy. It uses
+[sktime’s NaiveForecaster](https://www.sktime.net/docs/api-reference/sktimeforecastingnaivenaiveforecaster/)
+with the mean strategy on the [bundled airline series](https://www.sktime.net/docs/api-reference/sktimedatasetsload-airline/).
+The engineer identifies two knobs, the seasonal period and the trailing window.
+Bayesmith handles the search, constraints, trial records and selection.
+
+From the repository root, use a separate Python 3.12 environment so the example’s
+dependencies stay out of your host project.
+
+```sh
+python3.12 -m venv outputs/forecast-env
+(
+  . outputs/forecast-env/bin/activate &&
+  python -m pip install '.[optuna]' -r examples/sktime_airline/requirements.txt &&
+  bash examples/sktime_airline/run.sh
+)
+```
+
+The script creates a fresh bundle under `outputs/sktime-airline/`. Pass a different
+output directory as its first argument to repeat the experiment. It evaluates
+12 proposals against three expanding training windows, each followed by a year
+of validation. Lower mean absolute error (MAE) is better. The benchmark then
+compares the baseline and selected configuration on 1960, which was excluded
+from selection. Keep that final year out of further tuning decisions.
+
+- `results.json` records the baseline, winner, scores, direction and trial counts.
+- `holdout.json` records the independent comparison for this example.
+- `trials.jsonl` records the three validation errors, proposal source and status.
+- `VERIFICATION_REPORT.md` summarizes the search. An improvement is never required.
+
+The [GitHub Actions workflow](.github/workflows/sktime.yml) runs on pushes, pull
+requests and manual dispatch. It checks the scores and selected parameters,
+publishes a job summary and saves an artifact. It requires no API key.
+
+### Adapt this to another project
+
+Copy the example’s [brief](examples/sktime_airline/brief.md) and
+[benchmark](examples/sktime_airline/benchmark.py). Describe your knobs, valid
+bounds, objective and baseline. The benchmark is the small piece that knows how
+to call your library. It reads a JSON object from `sys.argv[1]`, checks the result
+and prints a finite number or a JSON object such as
+`{"objective": 4.21, "metrics": {"unit": "ms"}}` on its final line.
+For incorrect output print `{"status": "CORRECTNESS_FAIL"}`. Only supply trusted
+scripts. Generation copies the script without executing it. Install dependencies
+in the environment used to run the study. Package any required helpers separately.
+
+```sh
+bayesmith generate --brief my/brief.md --benchmark my/measure.py --out outputs/my-study
+cd outputs/my-study
+cat PLAN.md
+python run_study.py --mode real --budget 20
+python verify.py --mode real
+```
+
+The Python adapter defaults to one measurement without warmup for deterministic
+objectives. For hardware timing, configure warmup, repeated measurements and
+CPU affinity before running. Keep the machine, workload and thread limits fixed.
+Validate selected settings on the target hardware. Shared CI timings can vary.
 
 ## Talk demo with a real compiler
 
@@ -149,6 +210,8 @@ observations. It cannot demonstrate a significant improvement for the selected
 winner. Paired verification and automated discovery are on the [roadmap](ROADMAP.md).
 
 ## Examples
+
+- `examples/sktime_airline/` tunes a seasonal forecast and checks a held-out year.
 
 - `examples/prose/` contains a worker-pool brief and illustrative offline JSON response.
 
