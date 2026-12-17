@@ -19,14 +19,18 @@ def parse_brief(
     code_paths: list[str] | None = None,
     notes: str | None = None,
     env_path: str | None = None,
+    proposal: dict[str, Any] | None = None,
 ) -> tuple[ProblemProfile, str]:
     text = Path(path).read_text(encoding="utf-8")
     blocks = re.findall(r"```(?:yaml|yml)\s*\n(.*?)```", text, flags=re.IGNORECASE | re.DOTALL)
     data: dict[str, Any] = {}
     for block in blocks:
         loaded = yaml.safe_load(block) or {}
-        if isinstance(loaded, dict):
-            data.update(loaded)
+        if not isinstance(loaded, dict):
+            raise yaml.YAMLError("YAML profile must be a mapping")
+        data.update(loaded)
+    if not text.strip():
+        raise ValueError("brief is empty")
 
     sections: dict[str, str] = {}
     heading = None
@@ -59,10 +63,19 @@ def parse_brief(
             params.append(p)
 
         data = {
-            "problem": problem_text.strip().splitlines()[0][:200] or Path(path).stem,
+            "problem": (problem_text.strip() or Path(path).stem).splitlines()[0][:200],
             "parameters": params,
         }
 
+    if proposal is not None:
+        if not blocks and not data.get("parameters"):
+            data.pop("parameters", None)
+        for field, value in proposal.items():
+            if field in ("assumptions_made", "open_questions"):
+                data.setdefault(field, []).extend(value)
+            elif field not in data:
+                data[field] = value
+                data.setdefault("assumptions_made", []).append(f"Review model-proposed {field}.")
     data.setdefault("problem", Path(path).stem)
 
     assumptions = list(data.get("assumptions_made", []))
@@ -135,4 +148,11 @@ def parse_brief(
     data["open_questions"] = questions
 
     profile = ProblemProfile.model_validate(data)
+    for param in profile.parameters:
+        if param.baseline is None:
+            profile.assumptions_made.append(
+                f"Confirm inferred baseline {param.name} = {param.initial()}."
+            )
+    if "objectives" not in data:
+        profile.assumptions_made.append("Confirm default objective: maximize performance.")
     return profile, text

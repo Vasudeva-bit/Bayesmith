@@ -11,7 +11,7 @@ def parse_notes(source: str | Path | None) -> list[str]:
         return []
 
     text: str
-    if isinstance(source, Path) or (isinstance(source, str) and Path(source).is_file()):
+    if isinstance(source, Path):
         try:
             text = Path(source).read_text(encoding="utf-8", errors="replace")
         except OSError:

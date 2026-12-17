@@ -38,5 +38,5 @@ def test_parse_example_profile():
     assert profile.hardware_context.l3_bytes_per_sharing_domain == 33554432
     assert profile.hardware_context.l3_aggregate_bytes == 134217728
     assert not constraints_pass(
-        profile, {"P": 384, "Q": 512, "R": 5936}, {"L2_PER_CORE_BYTES": 1048576}
+        profile, {"P": 768, "Q": 512, "R": 5936}, {"L2_PER_CORE_BYTES": 1048576}
     )

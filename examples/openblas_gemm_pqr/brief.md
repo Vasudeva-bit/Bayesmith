@@ -19,7 +19,7 @@ parameters:
   - {name: Q, type: stepped_integer, bounds: [64, 768], step: 16, baseline: 512, source_ref: "fixtures/param.h:2", provenance: read-from-code}
   - {name: R, type: stepped_integer, bounds: [128, 8192], step: 16, baseline: 5936, source_ref: "fixtures/param.h:3", provenance: read-from-code}
 pre_eval_constraints:
-  - {name: p_q_panel_l2, expression: "P * Q * 8 <= 0.75 * L2_PER_CORE_BYTES", rationale: "Illustrative double-precision working-set budget; confirm panel accounting and target cache."}
+  - {name: p_q_panel_l2, expression: "P * Q * 4 <= 0.75 * L2_PER_CORE_BYTES", rationale: "Illustrative single-precision working-set budget; confirm panel accounting and target cache."}
 objectives: [{name: GFLOPs, direction: maximize}]
 aggregation: weighted_geometric_mean
 landscape: cliff_like_discrete

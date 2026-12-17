@@ -28,16 +28,14 @@ def _parse_int_literal(val_str: str) -> int | None:
         return None
 
 
-def scan_code(
-    paths: list[str], allowlist: list[str] | None = None
-) -> dict[str, dict[str, Any]]:
+def scan_code(paths: list[str], allowlist: list[str] | None = None) -> dict[str, dict[str, Any]]:
     """Scan code files for numeric constants, defines, and struct assignments with source references."""
     found: dict[str, dict[str, Any]] = {}
     for raw in paths:
         path = Path(raw)
         files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()]
-        for file in files:
-            if any(part in DENIED_PARTS for part in file.parts):
+        for file in sorted(files):
+            if file.is_symlink() or any(part in DENIED_PARTS for part in file.parts):
                 continue
             if allowlist and not any(file.match(pattern) for pattern in allowlist):
                 continue

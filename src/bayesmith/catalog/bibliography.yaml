@@ -63,3 +63,7 @@ references:
     title: A Survey on High-dimensional Gaussian Process Modeling with Application to Bayesian Optimization
     url: https://doi.org/10.1145/3545611
     kind: primary
+  optuna_gp_api:
+    title: Optuna GPSampler (see also installed Optuna 5.0.0 docstring)
+    url: https://optuna.readthedocs.io/en/stable/reference/samplers/generated/optuna.samplers.GPSampler.html
+    kind: primary

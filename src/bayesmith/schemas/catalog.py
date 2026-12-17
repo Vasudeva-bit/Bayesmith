@@ -29,16 +29,14 @@ class MethodBinding(StrictModel):
     kwargs: dict[str, Any] = Field(default_factory=dict)
 
 
-class CatalogMethod(BaseModel):
-    """A method entry in the catalog. Uses extra='allow' because backend_bindings values vary."""
-
-    model_config = ConfigDict(extra="allow")
+class CatalogMethod(StrictModel):
+    """Method and framework-specific argument mappings."""
 
     category: MethodCategory
     rule_ids: list[str]
     status: EvidenceStatus
     citation_keys: list[str] = Field(min_length=1)
-    backend_bindings: dict[str, Any] = Field(default_factory=dict)
+    backend_bindings: dict[str, MethodBinding] = Field(default_factory=dict)
 
 
 class CatalogRule(StrictModel):
@@ -70,7 +68,7 @@ class Catalog(BaseModel):
     @model_validator(mode="after")
     def validate_cross_references(self) -> Catalog:
         errors: list[str] = []
-        rule_ids = {r.rule_id for r in self.rules}
+        targets = {r.rule_id: r.recommend_method_id for r in self.rules}
 
         # Check methods reference valid rules and citations
         for method_id, method in self.methods.items():
@@ -78,8 +76,10 @@ class Catalog(BaseModel):
                 if key not in self.references:
                     errors.append(f"{method_id}: unknown citation {key}")
             for rid in method.rule_ids:
-                if rid not in rule_ids:
+                if rid not in targets:
                     errors.append(f"{method_id}: unknown rule ID {rid}")
+                elif targets[rid] != method_id:
+                    errors.append(f"{method_id}: {rid} recommends a different method")
 
         # Check rules reference valid methods and citations
         seen: set[str] = set()
@@ -89,6 +89,8 @@ class Catalog(BaseModel):
             seen.add(rule.rule_id)
             if rule.recommend_method_id not in self.methods:
                 errors.append(f"{rule.rule_id}: dangling method {rule.recommend_method_id}")
+            elif rule.rule_id not in self.methods[rule.recommend_method_id].rule_ids:
+                errors.append(f"{rule.rule_id}: missing reverse reference from method")
             for key in rule.citation_keys:
                 if key not in self.references:
                     errors.append(f"{rule.rule_id}: unknown citation {key}")

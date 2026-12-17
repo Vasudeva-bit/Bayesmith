@@ -14,11 +14,11 @@ rules:
   - rule_id: R_PRE_EVAL_REPARAM
     when: stepped_or_constraints
     recommend_method_id: pre_eval_filter
-    rationale: Represent stepped integers by integer indices and reject known-invalid points before evaluation.
+    rationale: Use native stepped integer distributions and reject known-invalid points before evaluation.
     citation_keys: [optuna]
     status: heuristic
   - rule_id: R_TPE_FALLBACK
-    when: optuna_backend
+    when: prefer_tpe
     recommend_method_id: tpe
     rationale: TPE is Optuna's well-supported sampler for mixed and discrete search spaces.
     citation_keys: [bergstra2011, optuna]
@@ -47,3 +47,9 @@ rules:
     rationale: Standard GP-based BO degrades in high dimensions; trust-region methods (e.g. TuRBO) restrict local modelling to remain sample-efficient.
     citation_keys: [eriksson2019, binois2022]
     status: hypothesis
+  - rule_id: R_SMOOTH_GP
+    when: smooth_numeric
+    recommend_method_id: optuna_gp
+    rationale: For a smooth numeric search of at most ten dimensions, try Optuna GPSampler with its native Matérn 5/2 ARD kernel and log expected improvement. The cutoff is heuristic.
+    citation_keys: [optuna_gp_api]
+    status: heuristic

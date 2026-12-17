@@ -16,6 +16,6 @@ capabilities:
   custom_kernel: false
   custom_acquisition: false
 limitations:
-  - "The generated v1 adapter does not implement a GP kernel/acquisition path."
+  - "The optional GPSampler uses its built-in kernel and acquisition."
   - "The generic adapter filters known constraints after ask; it logs/rejects before evaluation but is not a feasible-candidate sampler."
   - "The runner currently implements single objective only."

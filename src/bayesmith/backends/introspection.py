@@ -48,7 +48,7 @@ def inspect_backend(name: str, timeout: float = 5.0) -> dict[str, Any]:
         }
     except subprocess.TimeoutExpired:
         return {
-            "installed": True,
+            "installed": False,
             "package": package,
             "version": version,
             "introspection": "timeout",
@@ -86,7 +86,13 @@ result = {{
 }}
 
 try:
-    mod = importlib.import_module(module_name)
+    try:
+        mod = importlib.import_module(module_name)
+    except ModuleNotFoundError:
+        parent, _, cls = module_name.rpartition(".")
+        if not parent or not cls[0].isupper():
+            raise
+        mod = getattr(importlib.import_module(parent), cls)
     if not hasattr(mod, callable_name):
         result["error"] = f"module '{{module_name}}' has no attribute '{{callable_name}}'"
         print(json.dumps(result))
@@ -112,15 +118,24 @@ try:
 
     result["kwargs_valid"] = True
 
-    # Attempt dry-run instantiation if inspectable arguments permit
+    if not inspect.isclass(target):
+        result["verified"] = True
+        print(json.dumps(result))
+        sys.exit(0)
     try:
         # Filter kwargs to only those accepted or pass all if var_kwargs
         bound_kwargs = {{k: v for k, v in expected_kwargs.items() if k in param_names or has_var_kw}}
+        # Optuna loads these lazily, after the first startup trials.
+        if module_name == "optuna.samplers" and callable_name == "GPSampler":
+            importlib.import_module("torch")
+            importlib.import_module("scipy")
         instance = target(**bound_kwargs)
         result["instantiated"] = instance is not None
     except Exception as exc:
         result["instantiated"] = False
-        result["instantiation_note"] = str(exc)
+        result["error"] = str(exc)
+        print(json.dumps(result))
+        sys.exit(0)
 
     result["verified"] = True
 except Exception as exc:
@@ -176,7 +191,7 @@ def choose_backend(requested: str) -> tuple[str, dict[str, Any]]:
             "selected": "optuna",
             "reason": f"{requested} is inspection-only in this v1; its harness adapter is not implemented.",
         }
-    elif requested == "auto":
+    elif requested == "auto" and not results["optuna"]["installed"]:
         results["botorch"] = inspect_backend("botorch")
         results["smac3"] = inspect_backend("smac3")
     return "optuna", results

@@ -47,14 +47,16 @@ def _evaluate_predicate(
     noisy = (profile.noise_level_pct or 0) > 0
     supports_custom_kernel = caps.get("custom_kernel") is True
 
+    smooth = profile.landscape == "smooth" and 0 < numeric_dims == len(profile.parameters) <= 10
     predicates: dict[str, bool] = {
         "always": True,
         "stepped_or_constraints": has_stepped or has_constraints,
-        "optuna_backend": backend == "optuna",
+        "prefer_tpe": backend == "optuna" and not smooth,
+        "smooth_numeric": backend == "optuna" and smooth,
         "botorch_backend": backend == "botorch",
         "smac3_backend": backend == "smac3",
         "low_dimensional_numeric": numeric_dims <= 15 and backend == "botorch",
-        "high_dimensional": numeric_dims > 15,
+        "high_dimensional": backend == "botorch" and numeric_dims > 15,
         "failures_without_classifier": has_failures and not supports_custom_kernel,
         "failures_with_classifier": has_failures and supports_custom_kernel,
         "backend_supports_sobol": backend == "botorch" and bool(caps.get("ask_and_tell")),

@@ -1,5 +1,6 @@
 """Schemas for Bayesmith data models."""
 
+from bayesmith.expressions import safe_expression
 from bayesmith.schemas.backend_matrix import BackendCapabilities, BackendMatrixEntry
 from bayesmith.schemas.catalog import (
     BibliographyEntry,
@@ -20,7 +21,6 @@ from bayesmith.schemas.profile import (
     ProblemProfile,
     build_constraint_namespace,
     constraints_pass,
-    safe_expression,
 )
 
 __all__ = [

@@ -34,7 +34,7 @@ methods:
     rule_ids: [R_PRE_EVAL_REPARAM]
     status: established
     citation_keys: [optuna]
-    backend_bindings: {optuna: {callable: bayesmith.harness.constraints_pass}}
+    backend_bindings: {optuna: {callable: bayesmith.schemas.profile.constraints_pass}}
   noise_aware_gp:
     category: kernel
     rule_ids: [R_NOISE_AWARE_GP]
@@ -47,3 +47,9 @@ methods:
     status: hypothesis
     citation_keys: [eriksson2019, binois2022]
     backend_bindings: {botorch: {callable: botorch.generation.gen.gen_candidates_torch, kwargs: {strategy: turbo}}}
+  optuna_gp:
+    category: sampler
+    rule_ids: [R_SMOOTH_GP]
+    status: heuristic
+    citation_keys: [optuna_gp_api]
+    backend_bindings: {optuna: {callable: optuna.samplers.GPSampler, kwargs: {seed: 2026}}}

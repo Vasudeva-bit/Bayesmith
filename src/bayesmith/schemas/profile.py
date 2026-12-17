@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-import ast
-import operator
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from bayesmith.expressions import safe_expression
+
 
 class StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class Parameter(StrictModel):
-    name: str
+    name: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
     type: Literal[
         "continuous", "integer", "stepped_integer", "categorical", "ordinal", "boolean"
     ] = "integer"
@@ -38,7 +38,57 @@ class Parameter(StrictModel):
             raise ValueError("stepped_integer requires step or multiple_of")
         if self.type in {"categorical", "ordinal"} and not self.choices:
             raise ValueError(f"{self.type} parameter requires choices")
+        if self.type in ("categorical","ordinal","boolean") and self.bounds:
+            raise ValueError("bounds are only valid for numeric parameters")
+        if self.name in ("artifact","jobs"):
+            raise ValueError("reserved command placeholder name")
+        if self.condition:
+            raise ValueError("conditional parameters are unsupported in v1")
+        if self.scale == "log" and (
+            self.type != "continuous" or not self.bounds or self.bounds[0] <= 0
+        ):
+            raise ValueError("log scale requires positive continuous bounds")
+        if self.step is not None or self.multiple_of is not None:
+            if self.type not in ("integer", "stepped_integer") or (
+                self.step is not None and self.multiple_of is not None
+            ):
+                raise ValueError("use only one integer step or multiple_of")
+            stride = self.step if self.step is not None else self.multiple_of
+            if type(stride) is not int or stride < 1:
+                raise ValueError("step must be a positive integer")
+            if self.multiple_of and self.bounds and self.bounds[0] % stride:
+                raise ValueError("lower bound must align to multiple_of")
+        if self.type in ("integer", "stepped_integer", "continuous"):
+            assert self.bounds
+            lo, hi = self.bounds
+            if self.type != "continuous" and any(type(x) is not int for x in self.bounds):
+                raise ValueError("integer bounds required")
+            if self.baseline is not None:
+                if type(self.baseline) not in (float, int) or not lo <= self.baseline <= hi:
+                    raise ValueError("baseline outside bounds")
+                if self.type != "continuous" and (
+                    type(self.baseline) is not int
+                    or (self.baseline - lo) % (self.step or self.multiple_of or 1)
+                ):
+                    raise ValueError("baseline must be on the integer lattice")
+        else:
+            choices = [False, True] if self.type == "boolean" else self.choices
+            if any(type(x) not in (str, int, float, bool) for x in choices) or len(
+                set(choices)
+            ) != len(choices):
+                raise ValueError("choices must be distinct scalars")
+            if self.baseline is not None and not any(
+                type(x) is type(self.baseline) and x == self.baseline for x in choices
+            ):
+                raise ValueError("baseline must be a valid choice")
         return self
+
+    def initial(self) -> Any:
+        if self.baseline is not None:
+            return self.baseline
+        if self.type == "boolean":
+            return False
+        return self.bounds[0] if self.bounds else self.choices[0]
 
 
 class Constraint(StrictModel):
@@ -74,7 +124,7 @@ class HardwareContext(StrictModel):
 
 
 class ProblemProfile(StrictModel):
-    schema_version: str = "1.0"
+    schema_version: Literal["1.0"] = "1.0"
     problem: str
     parameters: list[Parameter] = Field(default_factory=list)
     pre_eval_constraints: list[Constraint] = Field(default_factory=list)
@@ -86,7 +136,7 @@ class ProblemProfile(StrictModel):
     noise_level_pct: float | None = None
     drift_notes: str | None = None
     trial_cost_seconds: float | None = None
-    budget_trials: int = 30
+    budget_trials: int = Field(default=30, ge=1, le=10000)
     batch_size: int = 1
     parallelism: int = 1
     failure_modes: list[FailureMode] = Field(default_factory=list)
@@ -99,38 +149,23 @@ class ProblemProfile(StrictModel):
 
     @model_validator(mode="after")
     def validate_constraints(self) -> ProblemProfile:
+        if len({p.name for p in self.parameters}) != len(self.parameters):
+            raise ValueError("duplicate parameter name")
+        if len(self.objectives) != 1 or self.parallelism != 1 or self.batch_size != 1:
+            raise ValueError("v1 supports one scalar objective and sequential trials")
         namespace = build_constraint_namespace(
             self,
-            {p.name: (p.baseline if p.baseline is not None else 1) for p in self.parameters},
+            {p.name: p.initial() for p in self.parameters},
         )
         for constraint in self.pre_eval_constraints:
             try:
                 safe_expression(constraint.expression, namespace)
-            except (SyntaxError, TypeError, ValueError) as exc:
+            except (SyntaxError, TypeError, ValueError, ArithmeticError) as exc:
                 raise ValueError(f"unsafe/invalid constraint {constraint.name!r}: {exc}") from exc
         return self
 
     assumptions_made: list[str] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
-
-
-_BIN = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
-}
-_CMP = {
-    ast.Eq: operator.eq,
-    ast.NotEq: operator.ne,
-    ast.Lt: operator.lt,
-    ast.LtE: operator.le,
-    ast.Gt: operator.gt,
-    ast.GtE: operator.ge,
-}
 
 
 def build_constraint_namespace(
@@ -155,46 +190,6 @@ def build_constraint_namespace(
                 values[key.upper()] = value
     values.update(params)
     return values
-
-
-def safe_expression(expression: str, values: dict[str, Any]) -> bool:
-    """Evaluate a deliberately small arithmetic/boolean expression; Python eval is never used."""
-    tree = ast.parse(expression, mode="eval")
-
-    def visit(node: ast.AST) -> Any:
-        if isinstance(node, ast.Expression):
-            return visit(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, bool)):
-            return node.value
-        if isinstance(node, ast.Name):
-            if node.id in values:
-                return values[node.id]
-            raise ValueError(f"unknown variable in expression: {node.id}")
-        if isinstance(node, ast.BinOp) and type(node.op) in _BIN:
-            return _BIN[type(node.op)](visit(node.left), visit(node.right))
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
-            val = visit(node.operand)
-            return (
-                not val
-                if isinstance(node.op, ast.Not)
-                else (+val if isinstance(node.op, ast.UAdd) else -val)
-            )
-        if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
-            vals = [bool(visit(v)) for v in node.values]
-            return all(vals) if isinstance(node.op, ast.And) else any(vals)
-        if isinstance(node, ast.Compare):
-            left = visit(node.left)
-            for op, right_node in zip(node.ops, node.comparators):
-                if type(op) not in _CMP:
-                    raise ValueError("comparison operator not allowed")
-                right = visit(right_node)
-                if not _CMP[type(op)](left, right):
-                    return False
-                left = right
-            return True
-        raise ValueError(f"unsafe or unsupported expression node: {type(node).__name__}")
-
-    return bool(visit(tree))
 
 
 def constraints_pass(

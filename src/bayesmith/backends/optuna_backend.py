@@ -6,6 +6,7 @@ from typing import Any
 
 from bayesmith.backends.base import BackendAdapter
 from bayesmith.backends.introspection import inspect_backend
+from bayesmith.planner.rule_engine import plan
 from bayesmith.schemas.profile import ProblemProfile
 
 
@@ -25,11 +26,14 @@ class OptunaBackend(BackendAdapter):
 
     def build_study_config(self, profile: ProblemProfile, seed: int = 2026) -> dict[str, Any]:
         maximize = profile.objectives[0].direction == "maximize" if profile.objectives else True
+        gp = any(r["method"] == "optuna_gp" for r in plan(profile, self.name))
+        startup = min(10, len(profile.parameters) + 2, max(1, profile.budget_trials // 3))
         return {
-            "sampler": "TPESampler",
+            "sampler": "GPSampler" if gp else "TPESampler",
             "sampler_kwargs": {
                 "seed": seed,
-                "multivariate": True,
+                "n_startup_trials": startup,
+                **({} if gp else {"multivariate": True}),
             },
             "storage": "sqlite:///study.db",
             "study_name": "bayesmith",
