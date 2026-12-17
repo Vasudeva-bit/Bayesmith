@@ -35,7 +35,15 @@ console = Console()
 def generate_command(
     brief: Path = typer.Option(..., "--brief", exists=True, readable=True),
     out: Path = typer.Option(..., "--out"),
-    code: list[Path] = typer.Option([], "--code"),
+    benchmark: Path | None = typer.Option(
+        None,
+        "--benchmark",
+        exists=True,
+        dir_okay=False,
+        readable=True,
+        help="Copy a trusted Python benchmark taking a JSON parameter object as its first argument.",
+    ),
+    code: list[Path] = typer.Option([], "--code", exists=True),
     notes: Path | None = typer.Option(None, "--notes", exists=True, readable=True),
     env: Path | None = typer.Option(None, "--env", exists=True, readable=True),
     backend: str = typer.Option("auto", "--backend"),
@@ -59,6 +67,10 @@ def generate_command(
         planner == "rule-only" and (llm_json or model or endpoint)
     ):
         raise typer.BadParameter("choose --planner rule-only or --planner llm for model options")
+    if llm_json and (model or endpoint):
+        raise typer.BadParameter("Use either --llm-json or the API options.")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise typer.BadParameter("Choose an empty output directory.")
     if research:
         raise typer.BadParameter("online research is not available in v1")
     proposal = metadata = None
@@ -95,7 +107,9 @@ def generate_command(
     if llm_json:
         inputs.append(str(llm_json))
     try:
-        path = generate(profile, str(brief), str(out), backend, inputs, planner, metadata)
+        path = generate(
+            profile, str(brief), str(out), backend, inputs, planner, metadata, benchmark
+        )
     except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from None
     console.print(f"Generated harness at {path}", style="green")
@@ -118,10 +132,17 @@ def export_prompt(
 @app.command("validate-brief")
 def validate_brief(
     brief: Path = typer.Option(..., "--brief", exists=True, readable=True),
-    code: list[Path] = typer.Option([], "--code"),
+    env: Path | None = typer.Option(None, "--env", exists=True, dir_okay=False),
+    notes: Path | None = typer.Option(None, "--notes", exists=True, dir_okay=False),
+    code: list[Path] = typer.Option([], "--code", exists=True),
 ) -> None:
     try:
-        profile, _ = parse_brief(brief, [str(p) for p in code])
+        profile, _ = parse_brief(
+            brief,
+            [str(p) for p in code],
+            notes.read_text() if notes else None,
+            str(env) if env else None,
+        )
     except (ValueError, OSError, yaml.YAMLError) as exc:
         raise typer.BadParameter(str(exc)) from None
     constants = scan_code([str(p) for p in code]) if code else {}

@@ -54,7 +54,15 @@ def generate(
     inputs: list[str] | None = None,
     planner: str = "rule-only",
     llm_metadata: dict[str, Any] | None = None,
+    benchmark: Path | None = None,
 ) -> Path:
+    if benchmark:
+        if benchmark.suffix != ".py" or not benchmark.is_file():
+            raise ValueError("--benchmark requires a Python file")
+        try:
+            compile(benchmark.read_bytes(), str(benchmark), "exec")
+        except SyntaxError as exc:
+            raise ValueError(f"Invalid benchmark syntax on line {exc.lineno}") from None
     dest = Path(out).resolve()
     if dest.exists() and any(dest.iterdir()):
         raise ValueError("output directory must be empty to protect existing studies")
@@ -153,6 +161,12 @@ def generate(
         "baseline": defaults,
         "constraint_environment": constraint_environment,
     }
+    if benchmark:
+        shutil.copyfile(benchmark, dest / "benchmark.py")
+        config.update(warmup=0, repeats=1)
+        config["evaluator"].update(
+            command=["{python}", "benchmark.py", "{params_json}"], build_inputs=["benchmark.py"]
+        )
     for field in (
         "failure_modes",
         "workloads",
@@ -219,6 +233,11 @@ def generate(
         "\n".join(f"- `{c.expression}` — {c.rationale}" for c in profile.pre_eval_constraints)
         or "No analytical constraints supplied."
     )
+    benchmark_note = (
+        "Review the copied benchmark.py before real runs. It receives one JSON parameter object per invocation. Defaults are one measurement and no warmup."
+        if benchmark
+        else "Configure a trusted evaluator command before real runs."
+    )
     plan_md = f"""# Tuning plan: {profile.problem}
 
 ## Recommendation
@@ -269,11 +288,15 @@ Hardware context: `{profile.hardware_context.model_dump_json(exclude_none=True)}
 
 ## Safe execution settings
 
-The trial budget counts all proposals, including rejected ones. The generated config caps the study at {config["hard_caps"]["budget_trials"]} trials, {config["hard_caps"]["wall_time_seconds"]} seconds, and {config["hard_caps"]["per_trial_timeout_seconds"]} seconds per trial. Builds default to at most {config["max_build_jobs"]} jobs and commands use `nice` {config["nice"]}. CPU pinning is optional and unset. Review `config.yaml` and the evaluator command before using `--mode real`. Builds should use an isolated source copy/worktree and a parameter-keyed cache; the generic command-only runner will not edit or build a host tree for you.
+{benchmark_note}
+
+The trial budget counts all proposals. Repeated and infeasible points skip evaluation. After a skip the runner tries a seeded random feasible point (up to 128 draws, a heuristic), recorded as `feasible_random`. The generated config caps the study at {config["hard_caps"]["budget_trials"]} trials, {config["hard_caps"]["wall_time_seconds"]} seconds, and {config["hard_caps"]["per_trial_timeout_seconds"]} seconds per trial. Builds default to at most {config["max_build_jobs"]} jobs and commands use `nice` {config["nice"]}. CPU pinning is optional and unset. Review `config.yaml` and the evaluator command before using `--mode real`. Builds should use an isolated source copy/worktree and a parameter-keyed cache; the generic command-only runner will not edit or build a host tree for you.
 """
     (dest / "PLAN.md").write_text(plan_md, encoding="utf-8")
     input_paths = inputs or [brief_path]
     hashes = {str(path): _hash(path) for path in _input_files(input_paths)}
+    if benchmark:
+        hashes[str(benchmark.resolve())] = _hash(dest / "benchmark.py")
     libraries = {}
     for distribution in ("pydantic", "PyYAML", "typer", "rich", "numpy", "scipy", "torch", "httpx"):
         try:
@@ -317,7 +340,7 @@ python run_study.py --mode synthetic
 python verify.py --mode synthetic
 ```
 
-For a fresh real bundle set `evaluator.command` to an argument list in a trusted isolated
+If you supplied `--benchmark`, review `benchmark.py` and install its dependencies. Otherwise set `evaluator.command` to an argument list in a trusted isolated
 `evaluator.cwd`. Map parameters explicitly using `parameter_env` (parameter to environment name).
 The benchmark must check correctness and print a finite number or JSON with `status` and `objective`
 on its last line. Aggregate workloads there. Commands run with your permissions.
@@ -330,8 +353,8 @@ python run_study.py --mode real
 python verify.py --mode real
 ```
 
-Inspect `trials.jsonl`, Optuna storage in `study.db`, and `VERIFICATION_REPORT.md`.
-For more trials raise the top-level `budget_trials` within the cap, then run
+Inspect `trials.jsonl`, Optuna storage in `study.db`, `results.json` and `VERIFICATION_REPORT.md`.
+You can override the total proposal count with `--budget 40`. For more trials raise the top-level `budget_trials` within the cap, then run
 `python run_study.py --mode real --resume` (use `synthetic` for a synthetic study).
 Rerun verification. Resume preserves observations but can change the suggestion sequence.
 Confirm any real candidate independently on held-out workloads.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,10 @@ def main() -> None:
 
     if not rows or any(r.get("mode") != args.mode for r in rows):
         raise SystemExit("No trials or study mode mismatch. Check --mode.")
+    if len({r["study_hash"] for r in rows}) != 1 or any(
+        r["trial_id"] != i for i, r in enumerate(rows)
+    ):
+        raise SystemExit("Mixed or incomplete trial log")
     status_counts: dict[str, int] = {}
     for r in rows:
         st = str(r.get("status", "UNKNOWN"))
@@ -58,7 +63,8 @@ def main() -> None:
         r
         for r in rows
         if r.get("status") == "OK"
-        and isinstance(r.get("objective"), (int, float))
+        and type(r.get("objective")) in (int, float)
+        and math.isfinite(r["objective"])
         and not r.get("imputed")
     ]
 
@@ -71,11 +77,22 @@ def main() -> None:
     if any(r.get("direction") != direction for r in rows):
         raise SystemExit("Objective direction changed since study")
     baseline = next((r for r in valid if r["trial_id"] == 0), None)
+    result: dict[str, Any] = {
+        "mode": args.mode,
+        "direction": direction,
+        "objective": objectives[0]["name"] if args.mode == "real" else "synthetic_score",
+        "n_trials": len(rows),
+        "status_counts": status_counts,
+        "baseline": None,
+        "best": None,
+    }
     if len(valid) < 2 or baseline is None:
         outcome = "INSUFFICIENT_VALID_TRIALS"
         body = "A valid baseline and another valid trial are required for comparison."
     else:
         best = (max if maximize else min)(valid, key=lambda r: r["objective"])
+        for label, row in (("baseline", baseline), ("best", best)):
+            result[label] = {key: row[key] for key in ("trial_id", "params", "objective")}
         base_val = float(baseline["objective"])
         best_val = float(best["objective"])
         delta = (best_val - base_val) * (1 if maximize else -1)
@@ -99,7 +116,7 @@ def main() -> None:
 
 | Metric | Baseline | Best Trial (#{best.get("trial_id", "—")}) | Gain in objective units |
 |---|---|---|---|
-| Objective ({direction}) | `{base_val:.6g}` | `{best_val:.6g}` | **{delta:+.6g}** |
+| {objectives[0]["name"] if args.mode == "real" else "Synthetic score"} ({direction}) | `{base_val:.6g}` | `{best_val:.6g}` | **{delta:+.6g}** |
 
 ### Parameter Configurations
 
@@ -147,6 +164,8 @@ paired ABBA/BAAB rounds were performed. Paired verification is planned.
     }
 """
     Path("VERIFICATION_REPORT.md").write_text(report, encoding="utf-8")
+    result["outcome"] = outcome
+    Path("results.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     print(outcome)
 
 

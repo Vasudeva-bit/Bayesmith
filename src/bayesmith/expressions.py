@@ -2,6 +2,7 @@
 
 import ast
 import operator
+from functools import lru_cache
 from typing import Any
 
 _BIN = {
@@ -23,13 +24,20 @@ _CMP = {
 }
 
 
-def safe_expression(expression: str, values: dict[str, Any]) -> bool:
-    """Evaluate a deliberately small arithmetic/boolean expression; Python eval is never used."""
+@lru_cache(maxsize=128)
+def _parse(expression: str) -> ast.Expression:
     if len(expression) > 1024:
         raise ValueError("constraint is too long")
     tree = ast.parse(expression, mode="eval")
     if sum(1 for _ in ast.walk(tree)) > 128:
         raise ValueError("constraint is too complex")
+
+    return tree
+
+
+def safe_expression(expression: str, values: dict[str, Any]) -> bool:
+    """Reuse immutable syntax trees but evaluate names for every new candidate."""
+    tree = _parse(expression)
 
     def visit(node: ast.AST) -> Any:
         if isinstance(node, ast.Expression):

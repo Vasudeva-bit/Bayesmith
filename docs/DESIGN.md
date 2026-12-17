@@ -31,8 +31,12 @@ for model-guided sampling. Increase the budget or tighten the search space.
 
 The generated runner asks for one point at a time, enqueuing the baseline first.
 Optuna records actual parameter values, including stepped integers. The generator
-and runner share the same limited numeric expression language. Known-invalid
-points skip execution. The evaluator and its child commands share a process group
+and runner share the same limited numeric expression language. Known-invalid and duplicate points skip execution. After a skip the runner tries
+up to 128 seeded random draws on the declared distributions to find an unseen
+feasible point for the next proposal. Logs label these as `feasible_random`.
+Three consecutive skips and another unsuccessful draw batch stop the search.
+This heuristic can miss a narrow feasible region. Repeats for timing belong
+inside one trial. The runner uses `--budget` as a total, including prior proposals. The evaluator and its child commands share a process group
 so the runner can terminate them at the trial deadline on POSIX. Commands use
 argument arrays, optional taskset affinity, child-only nice and build job hints.
 Users must isolate their source copies and respect job limits in custom scripts.
@@ -50,7 +54,10 @@ A feasibility classifier could model failures separately in a future adapter.
 ## Results and limits
 
 The SQLite study and JSONL records belong together. The runner refuses accidental
-overwrites and inconsistent resumes. Resume may change the proposal sequence.
+overwrites and inconsistent resumes. It checks trial IDs, parameters, values,
+the study fingerprint, Optuna version, runner source and declared build inputs.
+An interrupted write can still require manual recovery. Verification produces
+a machine-readable `results.json` and a Markdown report. Resume may change the proposal sequence.
 The trial budget counts all proposals. Wall time applies per invocation and the
 runner checks the deadline between optimizer calls. Reports exclude imputed and
 failed records. The illustrative bootstrap resamples observed gains relative to a

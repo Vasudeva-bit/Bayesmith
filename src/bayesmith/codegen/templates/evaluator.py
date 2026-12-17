@@ -11,6 +11,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -115,7 +116,12 @@ def main() -> int:
         return 0
 
     def run(argv, artifact=None):
-        replacements = {**params, "jobs": jobs}
+        replacements = {
+            **params,
+            "jobs": jobs,
+            "python": sys.executable,
+            "params_json": json.dumps(params, sort_keys=True, allow_nan=False),
+        }
         if artifact:
             replacements["artifact"] = str(artifact)
         cmd = [re.sub(r"{(\w+)}", lambda m: str(replacements.get(m[1], m[0])), arg) for arg in argv]
@@ -165,11 +171,15 @@ def main() -> int:
                     return finish(
                         status, str(data.get("error_message", "benchmark rejected result"))
                     )
-                result["metrics"].update(data.get("metrics", {}))
+                metrics = data.get("metrics", {})
+                if not isinstance(metrics, dict):
+                    raise TypeError
+                json.dumps(metrics, allow_nan=False)
+                result["metrics"].update(metrics)
                 data = data.get("objective")
             if type(data) not in (float, int) or not math.isfinite(data):
                 raise ValueError
-        except (TypeError, ValueError, IndexError):
+        except (TypeError, ValueError, IndexError, OverflowError):
             return finish("CORRECTNESS_FAIL", "Expected finite objective on last line")
         if i >= warmup:
             scores.append(float(data))

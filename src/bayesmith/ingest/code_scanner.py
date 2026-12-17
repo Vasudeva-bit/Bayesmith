@@ -12,7 +12,7 @@ DENIED_PARTS = {".git", "node_modules", "vendor", "build", "dist", ".venv"}
 
 def _parse_int_literal(val_str: str) -> int | None:
     """Parse integer literal in decimal or hexadecimal."""
-    val_str = val_str.strip().rstrip("uUlL")
+    val_str = val_str.strip().strip("()").strip().rstrip("uUlL")
     try:
         if val_str.lower().startswith("0x"):
             return int(val_str, 16)
@@ -31,10 +31,26 @@ def _parse_int_literal(val_str: str) -> int | None:
 def scan_code(paths: list[str], allowlist: list[str] | None = None) -> dict[str, dict[str, Any]]:
     """Scan code files for numeric constants, defines, and struct assignments with source references."""
     found: dict[str, dict[str, Any]] = {}
+    ambiguous: set[str] = set()
     for raw in paths:
         path = Path(raw)
+        if path.is_symlink():
+            continue
         files = [path] if path.is_file() else [p for p in path.rglob("*") if p.is_file()]
         for file in sorted(files):
+            if file.suffix.lower() not in {
+                ".c",
+                ".cpp",
+                ".cc",
+                ".cxx",
+                ".h",
+                ".hpp",
+                ".hh",
+                ".cu",
+                ".cuh",
+                ".py",
+            }:
+                continue
             if file.is_symlink() or any(part in DENIED_PARTS for part in file.parts):
                 continue
             if allowlist and not any(file.match(pattern) for pattern in allowlist):
@@ -48,7 +64,9 @@ def scan_code(paths: list[str], allowlist: list[str] | None = None) -> dict[str,
             for number, line in enumerate(lines, 1):
                 # C/C++ #define NAME VALUE
                 match = re.match(
-                    r"\s*#\s*define\s+([A-Za-z_]\w*)\s+([(\s]*[-+]?(?:0x[0-9a-fA-F]+|\d+(?:\s*\*\s*\d+)?)[)\s]*)\b",
+                    r"\s*#\s*define\s+([A-Za-z_]\w*)\s+"
+                    r"(\(?\s*[-+]?(?:0[xX][0-9a-fA-F]+|\d+(?:\s*\*\s*\d+)?)[uUlL]*\s*\)?)"
+                    r"\s*(?://.*|/\*.*?\*/)?$",
                     line,
                 )
                 # Python UPPER_CASE = VALUE
@@ -65,7 +83,12 @@ def scan_code(paths: list[str], allowlist: list[str] | None = None) -> dict[str,
                 if m:
                     symbol = m.group(1).upper() if m is assignment else m.group(1)
                     parsed_val = _parse_int_literal(m.group(2))
-                    if parsed_val is not None:
+                    if parsed_val is not None and symbol not in ambiguous:
+                        if symbol in found and found[symbol]["value"] != parsed_val:
+                            # Multiple platform branches are not a reliable baseline.
+                            ambiguous.add(symbol)
+                            del found[symbol]
+                            continue
                         found[symbol] = {
                             "value": parsed_val,
                             "source_ref": f"{file}:{number}",

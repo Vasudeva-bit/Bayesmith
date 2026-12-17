@@ -15,23 +15,15 @@ def parse_env(source: str | Path | None) -> HardwareContext:
     if source is None:
         return HardwareContext()
 
-    text: str
-    if isinstance(source, Path) or (isinstance(source, str) and Path(source).is_file()):
-        try:
-            text = Path(source).read_text(encoding="utf-8")
-        except OSError:
-            return HardwareContext()
+    if isinstance(source, Path) or (
+        "\n" not in source and len(source) < 240 and Path(source).is_file()
+    ):
+        text = Path(source).read_text(encoding="utf-8")
     else:
-        text = str(source)
-
-    try:
-        raw = yaml.safe_load(text) or {}
-    except yaml.YAMLError:
-        return HardwareContext()
-
-    if not isinstance(raw, dict):
-        return HardwareContext()
-
+        text = source
+    raw = yaml.safe_load(text)
+    if not isinstance(raw, dict) or not isinstance(raw.get("hardware_context", raw), dict):
+        raise yaml.YAMLError("environment YAML must contain a hardware mapping")
     data: dict[str, Any] = raw.get("hardware_context", raw)
     # Ensure known fields are typed properly
     fields = HardwareContext.model_fields.keys()

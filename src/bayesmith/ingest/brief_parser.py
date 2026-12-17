@@ -67,6 +67,15 @@ def parse_brief(
             "parameters": params,
         }
 
+    for key in (
+        "parameters",
+        "engineer_notes",
+        "environment_scope",
+        "assumptions_made",
+        "open_questions",
+    ):
+        if key in data and not isinstance(data[key], list):
+            raise ValueError(f"{key} must be a list")
     if proposal is not None:
         if not blocks and not data.get("parameters"):
             data.pop("parameters", None)
@@ -96,15 +105,19 @@ def parse_brief(
 
     # Ingest environment facts using env parser
     if env_path:
-        env_hw = parse_env(env_path)
+        env_hw = parse_env(Path(env_path))
         existing_hw = HardwareContext.model_validate(data.get("hardware_context", {}))
         # Merge, giving env_path precedence for specified hardware facts
         merged_hw_data = existing_hw.model_dump(exclude_none=True)
-        merged_hw_data.update(env_hw.model_dump(exclude_none=True))
+        merged_hw_data.update(env_hw.model_dump(exclude_none=True, exclude={"extra"}))
+        merged_hw_data["extra"] = {**existing_hw.extra, **env_hw.extra}
         data["hardware_context"] = merged_hw_data
 
     # Hardware cache topology guard: distinguish per-domain from aggregate L3
-    hw_raw = data.get("hardware_context", {})
+    hw_raw = HardwareContext.model_validate(data.get("hardware_context", {})).model_dump(
+        exclude_none=True
+    )
+    data["hardware_context"] = hw_raw
     if isinstance(hw_raw, dict):
         l3_domain = hw_raw.get("l3_bytes_per_sharing_domain")
         l3_agg = hw_raw.get("l3_aggregate_bytes")
@@ -130,7 +143,7 @@ def parse_brief(
         for p in data.get("parameters", []):
             if isinstance(p, dict):
                 # If step or multiple_of is missing or needs source_ref, look up matching symbol
-                p_name = p.get("name", "")
+                p_name = str(p.get("name", ""))
                 matching_keys = [
                     f"GEMM_DEFAULT_{p_name.upper()}",
                     f"GEMM_{p_name.upper()}",
@@ -138,6 +151,11 @@ def parse_brief(
                 ]
                 for k in matching_keys:
                     if k in symbols and not p.get("source_ref"):
+                        if p.get("baseline") is not None and p["baseline"] != symbols[k]["value"]:
+                            questions.append(
+                                f"Confirm {p_name} baseline. Brief and {symbols[k]['source_ref']} disagree."
+                            )
+                            break
                         p["source_ref"] = symbols[k]["source_ref"]
                         if p.get("baseline") is None:
                             p["baseline"] = symbols[k]["value"]

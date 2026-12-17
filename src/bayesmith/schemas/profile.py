@@ -19,11 +19,11 @@ class Parameter(StrictModel):
         "continuous", "integer", "stepped_integer", "categorical", "ordinal", "boolean"
     ] = "integer"
     bounds: list[float | int] | None = None
-    choices: list[Any] = Field(default_factory=list)
+    choices: list[str | int | float | bool] = Field(default_factory=list)
     step: float | int | None = None
     multiple_of: float | int | None = None
     scale: Literal["linear", "log"] = "linear"
-    baseline: Any | None = None
+    baseline: str | int | float | bool | None = None
     condition: str | None = None
     source_ref: str | None = None
     provenance: Literal["user-stated", "read-from-code", "LLM-assumed"] = "user-stated"
@@ -38,9 +38,9 @@ class Parameter(StrictModel):
             raise ValueError("stepped_integer requires step or multiple_of")
         if self.type in {"categorical", "ordinal"} and not self.choices:
             raise ValueError(f"{self.type} parameter requires choices")
-        if self.type in ("categorical","ordinal","boolean") and self.bounds:
+        if self.type in ("categorical", "ordinal", "boolean") and self.bounds:
             raise ValueError("bounds are only valid for numeric parameters")
-        if self.name in ("artifact","jobs"):
+        if self.name in ("artifact", "jobs", "python", "params_json"):
             raise ValueError("reserved command placeholder name")
         if self.condition:
             raise ValueError("conditional parameters are unsupported in v1")
@@ -64,7 +64,11 @@ class Parameter(StrictModel):
             if self.type != "continuous" and any(type(x) is not int for x in self.bounds):
                 raise ValueError("integer bounds required")
             if self.baseline is not None:
-                if type(self.baseline) not in (float, int) or not lo <= self.baseline <= hi:
+                if (
+                    not isinstance(self.baseline, (float, int))
+                    or isinstance(self.baseline, bool)
+                    or not lo <= self.baseline <= hi
+                ):
                     raise ValueError("baseline outside bounds")
                 if self.type != "continuous" and (
                     type(self.baseline) is not int
@@ -114,7 +118,7 @@ class HardwareContext(StrictModel):
     l1d_per_core_bytes: int | None = None
     l2_per_core_bytes: int | None = None
     l3_bytes_per_sharing_domain: int | None = None
-    num_l3_domains: int | None = None
+    num_l3_domains: int | None = Field(default=None, gt=0)
     l3_aggregate_bytes: int | None = None
     cores_per_domain: int | None = None
     smt: bool | None = None
@@ -125,7 +129,7 @@ class HardwareContext(StrictModel):
 
 class ProblemProfile(StrictModel):
     schema_version: Literal["1.0"] = "1.0"
-    problem: str
+    problem: str = Field(min_length=1)
     parameters: list[Parameter] = Field(default_factory=list)
     pre_eval_constraints: list[Constraint] = Field(default_factory=list)
     objectives: list[Objective] = Field(default_factory=lambda: [Objective()])

@@ -13,6 +13,7 @@ TrialStatus = Literal[
     "TIMEOUT",
     "CORRECTNESS_FAIL",
     "CONSTRAINT_VIOLATION",
+    "DUPLICATE",
 ]
 
 
