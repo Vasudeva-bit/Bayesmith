@@ -7,7 +7,9 @@ import hashlib
 import json
 import math
 import os
-import signal
+import re
+import shutil
+import statistics
 import subprocess
 import time
 from pathlib import Path
@@ -30,18 +32,15 @@ def _run_single_command(
     nice: int = 10,
     cpu_affinity: str | None = None,
 ) -> tuple[int, str, str, float]:
-    """Execute command in isolated subprocess session with optional CPU affinity and nice level."""
+    """Execute command in the evaluator process group with optional CPU affinity and nice level."""
     cmd = list(command)
     if cpu_affinity:
         cmd = ["taskset", "-c", str(cpu_affinity)] + cmd
 
     start = time.monotonic()
     try:
-        if hasattr(os, "nice"):
-            try:
-                os.nice(nice)
-            except OSError:
-                pass
+        if nice and shutil.which("nice"):
+            cmd = ["nice", "-n", str(nice), *cmd]
         process = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -49,21 +48,18 @@ def _run_single_command(
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            start_new_session=True,
+            # Stay in the evaluator process group so the runner can kill descendants.
         )
         try:
             stdout, stderr = process.communicate(timeout=timeout_s)
             elapsed = time.monotonic() - start
             return process.returncode, stdout, stderr, elapsed
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            process.communicate()
+            process.kill()
+            process.wait()
             return -999, "", "Command timed out", time.monotonic() - start
     except (OSError, subprocess.SubprocessError) as exc:
-        return -1, "", str(exc), time.monotonic() - start
+        return 127, "", str(exc), time.monotonic() - start
 
 
 def main() -> int:
@@ -103,115 +99,83 @@ def main() -> int:
     repeats = max(1, int(cfg.get("repeats", 1)))
     warmup = max(0, int(cfg.get("warmup", 0)))
 
-    # Set up environment variables
+    cwd = ev.get("cwd", ".")
     env = os.environ.copy()
+    env.pop("BAYESMITH_API_KEY", None)
     env.update({str(k): str(v) for k, v in ev.get("runtime_env", {}).items()})
-    for k, v in trial["params"].items():
-        env[str(k)] = str(v)
+    params = trial["params"]
+    for name, variable in ev.get("parameter_env", {}).items():
+        env[variable] = str(params[name])
+    jobs = str(cfg["max_build_jobs"])
+    env.update(CMAKE_BUILD_PARALLEL_LEVEL=jobs, MAKEFLAGS="-j" + jobs)
 
-    # If runtime_env_hook is configured, also set parameter_env mappings
-    for param_name, env_var in ev.get("parameter_env", {}).items():
-        if param_name in trial["params"]:
-            env[str(env_var)] = str(trial["params"][param_name])
-
-    # Optional build step (for build_per_trial mode)
-    if mode == "build_per_trial":
-        build_cmd = ev.get("build_command", [])
-        if build_cmd:
-            cache_dir = Path("build_cache") / _param_hash(trial["params"])
-            if cache_dir.exists():
-                result["cache_hit"] = True
-            else:
-                b_ret, _b_out, b_err, b_sec = _run_single_command(
-                    build_cmd, ev.get("cwd", "."), env, timeout_s, nice, cpu_affinity
-                )
-                result["build_seconds"] = b_sec
-                if b_ret != 0:
-                    status = "TIMEOUT" if b_ret == -999 else "BUILD_FAIL"
-                    result.update(status=status, error_message=b_err[-2000:])
-                    print(json.dumps(result, sort_keys=True))
-                    return 0
-                cache_dir.mkdir(parents=True, exist_ok=True)
-
-    # Benchmark execution
-    benchmark_cmd = ev.get("command", [])
-    if not benchmark_cmd:
-        result.update(status="BUILD_FAIL", error_message="No evaluator.command configured in config.yaml")
-        print(json.dumps(result, sort_keys=True))
+    def finish(status, error=""):
+        result.update(status=status, error_message=error[-2000:])
+        print(json.dumps(result, sort_keys=True, allow_nan=False))
         return 0
 
-    # Warmup runs
-    for _ in range(warmup):
-        _run_single_command(benchmark_cmd, ev.get("cwd", "."), env, timeout_s, nice, cpu_affinity)
+    def run(argv, artifact=None):
+        replacements = {**params, "jobs": jobs}
+        if artifact:
+            replacements["artifact"] = str(artifact)
+        cmd = [re.sub(r"{(\w+)}", lambda m: str(replacements.get(m[1], m[0])), arg) for arg in argv]
+        return _run_single_command(cmd, cwd, env, timeout_s, nice, cpu_affinity)
 
-    # Repeat runs
-    scores: list[float] = []
-    total_bench_sec = 0.0
-    for _ in range(repeats):
-        ret, stdout, stderr, elapsed = _run_single_command(
-            benchmark_cmd, ev.get("cwd", "."), env, timeout_s, nice, cpu_affinity
-        )
-        total_bench_sec += elapsed
+    artifact = None
+    if mode == "build_per_trial":
+        hashes = [
+            hashlib.sha256((Path(cwd) / name).read_bytes()).hexdigest()
+            for name in ev.get("build_inputs", [])
+        ]
+        key = _param_hash({"params": params, "evaluator": ev, "inputs": hashes, "jobs": jobs})
+        folder = Path("build_cache").resolve() / key
+        folder.mkdir(parents=True, exist_ok=True)
+        artifact = folder / "benchmark"
+        if artifact.is_file():
+            result["cache_hit"] = True
+        else:
+            temporary = folder / f"building-{os.getpid()}"
+            ret, _, err, elapsed = run(ev["build_command"], temporary)
+            result["build_seconds"] = elapsed
+            if ret or not temporary.is_file():
+                temporary.unlink(missing_ok=True)
+                return finish(
+                    "TIMEOUT" if ret == -999 else "BUILD_FAIL", err or "Missing build artifact"
+                )
+            temporary.replace(artifact)
 
-        if ret == -999:
-            result.update(status="TIMEOUT", error_message="per-trial timeout exceeded")
-            print(json.dumps(result, sort_keys=True))
-            return 0
-        elif ret < 0:
-            result.update(status="SEGFAULT", error_message=f"Process terminated by signal {-ret}")
-            print(json.dumps(result, sort_keys=True))
-            return 0
-        elif ret != 0:
-            result.update(status="BUILD_FAIL", error_message=stderr[-2000:])
-            print(json.dumps(result, sort_keys=True))
-            return 0
-
-        # Parse output: JSON line or single number
-        val: float | None = None
-        for line in reversed(stdout.strip().splitlines()):
-            line = line.strip()
-            if not line:
-                continue
+    scores = []
+    for i in range(warmup + repeats):
+        ret, stdout, stderr, elapsed = run(ev["command"], artifact)
+        result["benchmark_seconds"] += elapsed
+        if ret:
+            status = "TIMEOUT" if ret == -999 else "SEGFAULT" if ret == -11 else "BUILD_FAIL"
+            return finish(status, stderr or f"Command exited with {ret}")
+        try:
+            line = stdout.strip().splitlines()[-1]
             try:
                 data = json.loads(line)
-                if isinstance(data, dict):
-                    if "status" in data:
-                        result["status"] = data["status"]
-                    if "metrics" in data:
-                        result["metrics"].update(data["metrics"])
-                    if "objective" in data and data["objective"] is not None:
-                        val = float(data["objective"])
-                        break
-            except (json.JSONDecodeError, ValueError):
-                try:
-                    val = float(line)
-                    break
-                except ValueError:
-                    continue
-
-        if val is None:
-            result.update(
-                status="CORRECTNESS_FAIL",
-                error_message="Evaluator command output must contain JSON or a float number",
-            )
-            print(json.dumps(result, sort_keys=True))
-            return 0
-        scores.append(val)
-
-    result["benchmark_seconds"] = total_bench_sec
-    if scores:
-        scores.sort()
-        # Robust statistic: median
-        mid = len(scores) // 2
-        median_score = scores[mid] if len(scores) % 2 != 0 else (scores[mid - 1] + scores[mid]) / 2.0
-        result["objective"] = median_score
-        if len(scores) > 1:
-            mean = sum(scores) / len(scores)
-            var = sum((s - mean) ** 2 for s in scores) / (len(scores) - 1)
-            result["objective_std"] = math.sqrt(var)
-
-    print(json.dumps(result, sort_keys=True))
-    return 0
+            except json.JSONDecodeError:
+                data = float(line)
+            if isinstance(data, dict):
+                status = data.get("status", "OK")
+                if status != "OK":
+                    if status not in ("SEGFAULT", "TIMEOUT", "BUILD_FAIL", "CORRECTNESS_FAIL"):
+                        status = "CORRECTNESS_FAIL"
+                    return finish(
+                        status, str(data.get("error_message", "benchmark rejected result"))
+                    )
+                result["metrics"].update(data.get("metrics", {}))
+                data = data.get("objective")
+            if type(data) not in (float, int) or not math.isfinite(data):
+                raise ValueError
+        except (TypeError, ValueError, IndexError):
+            return finish("CORRECTNESS_FAIL", "Expected finite objective on last line")
+        if i >= warmup:
+            scores.append(float(data))
+    result["objective"] = statistics.median(scores)
+    result["objective_std"] = statistics.stdev(scores) if len(scores) > 1 else 0.0
+    return finish("OK")
 
 
 if __name__ == "__main__":

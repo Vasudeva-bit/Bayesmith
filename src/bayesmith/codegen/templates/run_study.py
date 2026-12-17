@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -15,78 +16,26 @@ from pathlib import Path
 
 import optuna
 import yaml
+from expressions import safe_expression
+from failures import impute_failure
 
 
-def valid(
-    params: dict[str, object], constraints: list[dict[str, str]], environment: dict[str, object]
-) -> bool:
-    """Safe AST expression evaluator for pre-evaluation constraints."""
-    import ast
-    import operator
-
-    bin_ops = {
-        ast.Add: operator.add,
-        ast.Sub: operator.sub,
-        ast.Mult: operator.mul,
-        ast.Div: operator.truediv,
-        ast.FloorDiv: operator.floordiv,
-        ast.Mod: operator.mod,
-        ast.Pow: operator.pow,
-    }
-    cmp_ops = {
-        ast.Eq: operator.eq,
-        ast.NotEq: operator.ne,
-        ast.Lt: operator.lt,
-        ast.LtE: operator.le,
-        ast.Gt: operator.gt,
-        ast.GtE: operator.ge,
-    }
-
-    values: dict[str, object] = {}
-    for k, v in environment.items():
-        values[k] = v
-        if isinstance(k, str):
-            values[k.upper()] = v
-    values.update(params)
-
-    def ev(n: ast.AST):
-        if isinstance(n, ast.Expression):
-            return ev(n.body)
-        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float, bool)):
-            return n.value
-        if isinstance(n, ast.Name):
-            if n.id in values:
-                return values[n.id]
-            raise ValueError(f"unknown variable in constraint: {n.id}")
-        if isinstance(n, ast.BinOp) and type(n.op) in bin_ops:
-            return bin_ops[type(n.op)](ev(n.left), ev(n.right))
-        if isinstance(n, ast.Compare):
-            left = ev(n.left)
-            for op, right in zip(n.ops, n.comparators):
-                if type(op) not in cmp_ops or not cmp_ops[type(op)](left, ev(right)):
-                    return False
-                left = ev(right)
-            return True
-        if isinstance(n, ast.BoolOp) and isinstance(n.op, (ast.And, ast.Or)):
-            vals = [bool(ev(x)) for x in n.values]
-            return all(vals) if isinstance(n.op, ast.And) else any(vals)
-        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd, ast.Not)):
-            val = ev(n.operand)
-            return not val if isinstance(n.op, ast.Not) else (+val if isinstance(n.op, ast.UAdd) else -val)
-        raise ValueError(f"unsupported or unsafe constraint node: {type(n).__name__}")
-
-    return all(bool(ev(ast.parse(c["expression"], mode="eval"))) for c in constraints)
+def valid(params, constraints, environment):
+    namespace = {**environment, **params}
+    try:
+        return all(safe_expression(c["expression"], namespace) for c in constraints)
+    except ArithmeticError:
+        return False
 
 
-def suggest(trial, profile, baseline):
+def suggest(trial, profile):
     params = {}
     for p in profile["parameters"]:
         name, kind = p["name"], p["type"]
         if kind in ("integer", "stepped_integer"):
             lo, hi = p["bounds"]
             step = int(p.get("step") or p.get("multiple_of") or 1)
-            nsteps = math.floor((hi - lo) / step)
-            params[name] = lo + trial.suggest_int(f"{name}__index", 0, nsteps) * step
+            params[name] = trial.suggest_int(name, lo, hi - (hi - lo) % step, step=step)
         elif kind == "continuous":
             params[name] = trial.suggest_float(name, *p["bounds"], log=p.get("scale") == "log")
         elif kind == "boolean":
@@ -117,28 +66,17 @@ def invoke(params, trial_id, seed, synthetic, timeout_s):
         )
         try:
             out, err = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
+            if isinstance(exc, KeyboardInterrupt):
+                raise
             return {"status": "TIMEOUT", "error_message": "runner timeout"}
         if proc.returncode != 0:
             return {"status": "BUILD_FAIL", "error_message": err[-2000:]}
         return json.loads(out.strip().splitlines()[-1])
     finally:
         Path(filename).unlink(missing_ok=True)
-
-
-def valid_objectives(log: Path) -> list[float]:
-    if not log.exists():
-        return []
-    rows = (json.loads(line) for line in log.read_text().splitlines() if line.strip())
-    return [
-        float(row["objective"])
-        for row in rows
-        if row.get("status") == "OK"
-        and isinstance(row.get("objective"), (int, float))
-        and not row.get("imputed")
-    ]
 
 
 def main():
@@ -149,113 +87,131 @@ def main():
     args = ap.parse_args()
     cfg = yaml.safe_load(Path("config.yaml").read_text())
     profile = cfg["profile"]
-    if (
-        not cfg.get("budget_trials")
-        or not cfg.get("wall_time_seconds")
-        or not cfg.get("per_trial_timeout_seconds")
-    ):
-        raise SystemExit("finite trial, wall-time, and per-trial caps are required")
-    caps = cfg["hard_caps"]
-    for key in ("budget_trials", "wall_time_seconds", "per_trial_timeout_seconds"):
-        if cfg[key] > caps[key]:
-            raise SystemExit(f"{key} exceeds the generated hard cap ({caps[key]})")
-    cfg["use_catalog_fallback"] = args.use_catalog_fallback or cfg.get(
-        "use_catalog_fallback", False
-    )
-    db_file = Path("study.db")
-    if not args.resume and db_file.exists():
-        db_file.unlink(missing_ok=True)
-        Path("trials.jsonl").unlink(missing_ok=True)
-    db = "sqlite:///study.db"
-    sampler = optuna.samplers.TPESampler(seed=cfg["seed"], multivariate=True)
+    if not profile["parameters"]:
+        raise SystemExit("Draft only. Specify tuning parameters and regenerate.")
+    for key, limit in {
+        "budget_trials": 10000,
+        "wall_time_seconds": 604800,
+        "per_trial_timeout_seconds": 86400,
+    }.items():
+        if type(cfg[key]) is not int or not 1 <= cfg[key] <= min(limit, cfg["hard_caps"][key]):
+            raise SystemExit(f"{key} must be a positive integer within the generated hard cap")
+    if not 0 <= cfg["imputation_margin_fraction"] <= 1 or not 1 <= cfg["max_build_jobs"] <= 4:
+        raise SystemExit("Invalid imputation margin or build job limit")
+    ev = cfg["evaluator"]
+    if args.mode == "real":
+        if not ev.get("command") or not isinstance(ev["command"], list):
+            raise SystemExit("Set evaluator.command to an argument list before real evaluation")
+        if ev["mode"] not in ("build_per_trial", "command_only", "runtime_env_hook"):
+            raise SystemExit("Unknown evaluator mode")
+        if ev["mode"] == "build_per_trial" and (
+            not isinstance(ev["build_command"], list)
+            or not all(
+                any("{artifact}" in arg for arg in ev[k]) for k in ("command", "build_command")
+            )
+        ):
+            raise SystemExit("Both build_command and command must use {artifact}")
+    baseline = cfg["baseline"]
+    constraints = profile.get("pre_eval_constraints", [])
+    env = cfg.get("constraint_environment", {})
+    if not valid(baseline, constraints, env):
+        raise SystemExit("Baseline violates a pre-evaluation constraint. Check config.yaml.")
+    db, log = Path("study.db"), Path("trials.jsonl")
+    if db.exists() != log.exists():
+        raise SystemExit("Incomplete study files. Recover the matching database and log.")
+    if db.exists() and not args.resume:
+        raise SystemExit("Study exists. Use --resume or a fresh bundle.")
+    rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    fallback = args.use_catalog_fallback or cfg.get("use_catalog_fallback")
+    sampler_name = "TPESampler" if fallback else cfg["sampler"]
+    identity = {k: v for k, v in cfg.items() if k != "budget_trials"}
+    identity.update(mode=args.mode, sampler=sampler_name)
+    if args.mode == "real":
+        identity["build_hashes"] = [
+            hashlib.sha256((Path(ev["cwd"]) / name).read_bytes()).hexdigest()
+            for name in ev.get("build_inputs", [])
+        ]
+    fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    if any(r.get("study_hash") != fingerprint for r in rows):
+        raise SystemExit("Study mode, inputs or configuration changed. Use a fresh bundle.")
+    kwargs = {"seed": cfg["seed"] + len(rows), "n_startup_trials": cfg["n_startup_trials"]}
+    if sampler_name == "GPSampler":
+        try:
+            import scipy  # noqa: F401
+            import torch
+        except ImportError:
+            raise SystemExit("Install torch and scipy or use --use-catalog-fallback")
+        torch.set_num_threads(1)
+        sampler = optuna.samplers.GPSampler(**kwargs)
+    elif sampler_name == "TPESampler":
+        sampler = optuna.samplers.TPESampler(multivariate=True, **kwargs)
+    else:
+        raise SystemExit("Unknown sampler")
+    direction = profile["objectives"][0]["direction"]
     study = optuna.create_study(
-        direction="maximize" if profile["objectives"][0]["direction"] == "maximize" else "minimize",
+        direction=direction,
         sampler=sampler,
-        storage=db,
+        storage="sqlite:///study.db",
         study_name="bayesmith",
         load_if_exists=args.resume,
     )
-    baseline = cfg.get("baseline", {})
-    existing = len(study.trials)
-    if len(study.trials) == 0:
+    if len(study.trials) != len(rows):
+        raise SystemExit(
+            "Database and trial log disagree. Inspect interrupted study before continuing."
+        )
+    if not rows:
         study.enqueue_trial(baseline)
-    started = time.monotonic()
-    log = Path("trials.jsonl")
-    while (
-        len(study.trials) < cfg["budget_trials"]
-        and time.monotonic() - started < cfg["wall_time_seconds"]
-    ):
+    good = [r["objective"] for r in rows if r["status"] == "OK"]
+    existing = len(rows)
+    deadline = time.monotonic() + cfg["wall_time_seconds"]
+    for number in range(existing, cfg["budget_trials"]):
+        if time.monotonic() >= deadline:
+            break
         trial = study.ask()
-        params = baseline if trial.number == 0 else suggest(trial, profile, baseline)
-        if (
-            trial.number != 0
-            and profile["pre_eval_constraints"]
-            and not valid(
-                params, profile["pre_eval_constraints"], cfg.get("constraint_environment", {})
-            )
-        ):
-            # Reject before evaluation; a bounded penalty only keeps scalar TPE usable.
-            good = valid_objectives(log)
-            maximize = study.direction.name == "MAXIMIZE"
-            worst = (min(good) if maximize else max(good)) if good else 0.0
-            scale = max(max(good) - min(good), abs(worst) * 0.01, 1e-12) if good else 1.0
-            margin = cfg["imputation_margin_fraction"] * scale
-            penalty = worst - margin if maximize else worst + margin
-            study.tell(trial, penalty)
-            record = {
-                "trial_id": trial.number,
-                "params": params,
-                "status": "CONSTRAINT_VIOLATION",
-                "objective": None,
-                "imputed_objective": penalty,
-                "imputed": True,
-                "cold_start_imputation": not bool(good),
-            }
+        params = suggest(trial, profile)
+        if number == 0 and params != baseline:
+            raise SystemExit("Baseline outside declared search space")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            record = {"status": "TIMEOUT", "error_message": "wall budget exhausted"}
+        elif not valid(params, constraints, env):
+            record = {"status": "CONSTRAINT_VIOLATION"}
         else:
             record = invoke(
                 params,
-                trial.number,
-                cfg["seed"] + trial.number,
+                number,
+                cfg["seed"] + number,
                 args.mode == "synthetic",
-                min(
-                    cfg["per_trial_timeout_seconds"],
-                    max(0.1, cfg["wall_time_seconds"] - (time.monotonic() - started)),
-                ),
+                min(cfg["per_trial_timeout_seconds"], remaining),
             )
-            record["params"] = params
-            record["trial_id"] = trial.number
-            if (
-                trial.number == 0
-                and profile["pre_eval_constraints"]
-                and not valid(
-                    params, profile["pre_eval_constraints"], cfg.get("constraint_environment", {})
-                )
-            ):
-                record["baseline_constraint_warning"] = (
-                    "baseline was evaluated despite a pre-evaluation constraint violation"
-                )
-            if record.get("status") == "OK" and isinstance(record.get("objective"), (int, float)):
-                study.tell(trial, float(record["objective"]))
+        record.update(
+            params=params,
+            trial_id=number,
+            mode=args.mode,
+            study_hash=fingerprint,
+            direction=direction,
+            sampler=sampler_name,
+        )
+        value = record.get("objective")
+        if record["status"] == "OK" and type(value) in (float, int) and math.isfinite(value):
+            study.tell(trial, value)
+            good.append(value)
+        else:
+            if record["status"] == "OK":
+                record["status"] = "CORRECTNESS_FAIL"
+            record.update(objective=None, imputed=False)
+            if not good or record["status"] == "CONSTRAINT_VIOLATION":
+                study.tell(trial, state=optuna.trial.TrialState.FAIL)
             else:
-                good = valid_objectives(log)
-                worst = (
-                    (min(good) if study.direction.name == "MAXIMIZE" else max(good))
-                    if good
-                    else 0.0
-                )
-                scale = max(max(good) - min(good), abs(worst) * 0.01, 1e-12) if good else 1.0
-                margin = cfg["imputation_margin_fraction"] * scale
-                imputed = worst - margin if study.direction.name == "MAXIMIZE" else worst + margin
-                study.tell(trial, imputed)
-                record.update(
-                    objective=None,
-                    imputed_objective=imputed,
-                    imputed=True,
-                    cold_start_imputation=not bool(good),
-                )
+                penalty, _ = impute_failure(good, direction, cfg["imputation_margin_fraction"])
+                study.tell(trial, penalty)
+                record.update(imputed=True, imputed_objective=penalty)
         with log.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, sort_keys=True) + "\n")
-    print(f"Completed {len(study.trials) - existing} trials; records: {log}")
+            f.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
+        rows.append(record)
+    print(f"Completed {len(rows) - existing} trials; records: {log}")
+    if not good:
+        raise SystemExit("No successful evaluations. Inspect trials.jsonl.")
 
 
 if __name__ == "__main__":

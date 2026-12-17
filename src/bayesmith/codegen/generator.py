@@ -16,8 +16,9 @@ import yaml
 
 from bayesmith import __version__
 from bayesmith.backends.introspection import choose_backend, verify_component
+from bayesmith.backends.optuna_backend import OptunaBackend
 from bayesmith.planner.rule_engine import plan
-from bayesmith.schemas.profile import ProblemProfile
+from bayesmith.schemas.profile import ProblemProfile, build_constraint_namespace, constraints_pass
 
 
 def _hash(path: str | Path) -> str:
@@ -31,7 +32,11 @@ def _input_files(inputs: list[str]) -> list[Path]:
         path = Path(raw)
         candidates = path.rglob("*") if path.is_dir() else [path]
         for candidate in candidates:
-            if not candidate.is_file() or any(part in denied for part in candidate.parts):
+            if (
+                candidate.is_symlink()
+                or not candidate.is_file()
+                or any(part in denied for part in candidate.parts)
+            ):
                 continue
             try:
                 if candidate.stat().st_size <= 1_000_000:
@@ -48,9 +53,15 @@ def generate(
     backend: str = "auto",
     inputs: list[str] | None = None,
     planner: str = "rule-only",
+    llm_metadata: dict[str, Any] | None = None,
 ) -> Path:
     dest = Path(out).resolve()
-    dest.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and any(dest.iterdir()):
+        raise ValueError("output directory must be empty to protect existing studies")
+    if any(Path(x).is_dir() and dest.is_relative_to(Path(x).resolve()) for x in inputs or []):
+        raise ValueError("choose an output directory outside the scanned code")
+    study = OptunaBackend().build_study_config(profile)
+    checks: dict[str, Any] = {}
     selected, introspection = choose_backend(backend)
     fired = plan(profile, selected)
     methods_catalog = yaml.safe_load(
@@ -69,43 +80,54 @@ def generate(
             callable_path = bindings.get("callable")
             if callable_path and "." in callable_path:
                 mod_name, func_name = callable_path.rsplit(".", 1)
-                test_kwargs = {
-                    k: (2026 if "seed" in k else True if "multivariate" in k else 0.15 if "margin" in k else v)
-                    for k, v in bindings.get("kwargs", {}).items()
-                }
-                res = verify_component(mod_name, func_name, test_kwargs)
+                kwargs = bindings.get("kwargs", {})
+                if method_info["category"] == "sampler":
+                    kwargs = study["sampler_kwargs"]
+                res = verify_component(
+                    mod_name, func_name, kwargs, timeout=20 if method_id == "optuna_gp" else 5
+                )
+                checks[method_id] = res
                 if not res.get("verified"):
+                    if method_id != "optuna_gp":
+                        raise ValueError(f"Cannot verify {method_id}: {res.get('error')}")
                     dropped_suggestions.append(
                         {
-                            "slot": method_info.get("category", "sampler"),
+                            "slot": "sampler",
                             "proposed_method": method_id,
-                            "reason": res.get("error") or "component signature verification failed",
-                            "fallback_method": "catalog_fallback",
+                            "reason": res.get("error"),
+                            "fallback_method": "tpe",
                         }
                     )
+                    fallback = profile.model_copy(update={"landscape": "mixed_combinatorial"})
+                    study = OptunaBackend().build_study_config(fallback)
+                    fired = plan(fallback, selected)
+                    checks["tpe"] = verify_component(
+                        "optuna.samplers", "TPESampler", study["sampler_kwargs"]
+                    )
+                    if not checks["tpe"]["verified"]:
+                        raise ValueError("Cannot verify fallback TPE sampler")
 
-    defaults = {
-        p.name: (
-            p.baseline if p.baseline is not None else (p.bounds[0] if p.bounds else p.choices[0])
-        )
-        for p in profile.parameters
-    }
-    constraint_environment: dict[str, Any] = {}
-    for key, value in profile.hardware_context.model_dump(exclude_none=True).items():
-        if isinstance(value, (int, float, bool)):
-            constraint_environment[key] = value
-            constraint_environment[key.upper()] = value
-    for key, value in profile.hardware_context.extra.items():
-        if isinstance(value, (int, float, bool)):
-            constraint_environment[key] = value
-            constraint_environment[key.upper()] = value
+    defaults = {p.name: p.initial() for p in profile.parameters}
+    caveat = ""
+    if not profile.parameters:
+        caveat = "> Draft only. Supply tunable parameters before running."
+    elif not constraints_pass(profile, defaults):
+        caveat = "> Baseline violates a known constraint. Review the brief before running."
+    dest.mkdir(parents=True, exist_ok=True)
+    constraint_environment = build_constraint_namespace(profile, {})
     config: dict[str, Any] = {
-        "profile": profile.model_dump(mode="json"),
+        "profile": profile.model_dump(
+            mode="json",
+            exclude_none=True,
+            exclude={"budget_trials": True, "parameters": {"__all__": {"baseline"}}},
+        ),
+        "sampler": study["sampler"],
+        "n_startup_trials": study["sampler_kwargs"]["n_startup_trials"],
         "backend": selected,
         "backend_version": introspection.get(selected, {}).get("version"),
         "use_catalog_fallback": False,
         "seed": 2026,
-        "budget_trials": min(max(profile.budget_trials, 2), 10000),
+        "budget_trials": profile.budget_trials,
         "wall_time_seconds": 86400,
         "per_trial_timeout_seconds": 3600,
         "hard_caps": {
@@ -119,37 +141,53 @@ def generate(
         "repeats": 3,
         "warmup": 1,
         "imputation_margin_fraction": 0.15,
-        "regression_tolerance_pct": 2.0,
-        "verification_rounds": 10,
         "evaluator": {
             "mode": "command_only",
             "command": [],
             "cwd": ".",
             "build_command": [],
-            "max_build_jobs": 4,
+            "build_inputs": [],
             "runtime_env": {},
             "parameter_env": {},
         },
         "baseline": defaults,
         "constraint_environment": constraint_environment,
     }
+    for field in (
+        "failure_modes",
+        "workloads",
+        "environment_scope",
+        "engineer_notes",
+        "assumptions_made",
+        "open_questions",
+        "fidelity_ladder",
+    ):
+        if not config["profile"][field]:
+            del config["profile"][field]
+    for param in config["profile"]["parameters"]:
+        if not param["choices"]:
+            del param["choices"]
     (dest / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     template_dir = Path(__file__).parent / "templates"
     for name in ("evaluator.py", "run_study.py", "verify.py", "synthetic_objective.py"):
         shutil.copyfile(template_dir / name, dest / name)
+    shutil.copyfile(template_dir.parents[1] / "expressions.py", dest / "expressions.py")
+    shutil.copyfile(template_dir.parents[1] / "planner" / "failures.py", dest / "failures.py")
     table = "\n".join(
-        f"| {r['method']} | Tier 1 | {r['rule_id']}: {r['rationale']} | {'; '.join(r['citation_keys'])} | {r['status']} | catalog fallback |"
+        f"| {methods_catalog[r['method']]['category']} | {r['method']} | Tier 1 | {r['rule_id']}: {r['rationale']} | {'; '.join(r['citation_keys'])} | {r['status']} | {'TPE' if r['method'] == 'optuna_gp' else '—'} |"
         for r in fired
     )
     citation_keys = sorted({key for rule in fired for key in rule["citation_keys"]})
     citation_lines = []
     for key in citation_keys:
         entry = bibliography.get(key, {"title": key, "url": "", "kind": "unverified"})
-        citation_lines.append(f"- `{key}`: [{entry['title']}]({entry['url']}) — {entry.get('kind', 'unverified')}")
+        citation_lines.append(
+            f"- `{key}`: [{entry['title']}]({entry['url']}) — {entry.get('kind', 'unverified')}"
+        )
     citation_section = "\n".join(citation_lines)
     params = (
         "\n".join(
-            f"| {p.name} | {p.type} | {p.bounds or p.choices} | {p.step or p.multiple_of or '—'} | {p.baseline} | {p.source_ref or 'brief/profile'} | {p.provenance} |"
+            f"| {p.name} | {p.type} | {p.bounds or p.choices} | {p.step or p.multiple_of or '—'} | {defaults[p.name]} | {p.source_ref or 'brief/profile'} | {p.provenance} |"
             for p in profile.parameters
         )
         or "| _none parsed_ | — | — | — | — | brief | user-stated |"
@@ -177,11 +215,17 @@ def generate(
         if dropped_suggestions
         else ""
     )
+    constraint_list = (
+        "\n".join(f"- `{c.expression}` — {c.rationale}" for c in profile.pre_eval_constraints)
+        or "No analytical constraints supplied."
+    )
     plan_md = f"""# Tuning plan: {profile.problem}
 
 ## Recommendation
 
-Backend: **{selected}** (generator version {__version__}; installed version {introspection.get(selected, {}).get("version", "not installed")}). The default profile is discrete and expense-conscious, so Optuna TPE is the Tier-1 sampler. The harness does not execute the target in the optimizer process.
+Backend: **{selected}** (generator version {__version__}; installed version {introspection.get(selected, {}).get("version", "not installed")}). Selected sampler **{config["sampler"]}**. The startup target includes the baseline and uses the smallest of 10, dimensions + 2 and one third of the trial budget rounded down (minimum one). This heuristic sets {config["n_startup_trials"]} startup observations. It does not establish a minimum budget or an optimal method. TPE uses density estimates without a separate GP kernel. The optional GP uses the framework's built-in kernel and acquisition.
+{caveat}
+The harness does not execute the target in the optimizer process.
 {warning}
 {backend_warning}
 {dropped_warning}
@@ -191,11 +235,13 @@ Backend: **{selected}** (generator version {__version__}; installed version {int
 |---|---|---|---:|---:|---|---|
 {params}
 
-Landscape: `{profile.landscape}`. Objectives: {", ".join(f"{o.name} ({o.direction})" for o in profile.objectives)}. Aggregation: `{profile.aggregation}`. Budget: {config["budget_trials"]} trials; per-trial timeout: {config["per_trial_timeout_seconds"]} s; wall-time cap: {config["wall_time_seconds"]} s.
+Landscape: `{profile.landscape}`. Objectives: {", ".join(f"{o.name} ({o.direction})" for o in profile.objectives)}. Requested workload aggregation (benchmark responsibility): `{profile.aggregation}`. Budget: {config["budget_trials"]} trials; per-trial timeout: {config["per_trial_timeout_seconds"]} s; wall-time cap: {config["wall_time_seconds"]} s.
 
 ## Constraints and failures
 
-Pre-evaluation constraints are evaluated before the evaluator subprocess. Stepped integers should be sampled on their declared lattice. Baseline trial 0 is retained as the reference even when it violates a constraint (a warning is written to the trial record). Black-box failures are labeled and excluded from best-result reporting. To keep a scalar optimizer usable, failures receive direction-aware worst-valid-observation imputation minus/plus {config["imputation_margin_fraction"]:.0%} of observed valid range; this is a **heuristic**, with a conservative cold-start penalty until valid data exist. Imputed values never become reported results or noise estimates. A feasibility classifier is documented as an alternative but is not selected by this backend adapter.
+{constraint_list}
+
+Pre-evaluation constraints are evaluated before the evaluator subprocess. Stepped integers are sampled on their declared lattice. Trial 0 must be feasible. Black-box failures are labeled and excluded from best-result reporting. To keep a scalar optimizer usable, failures receive direction-aware worst-valid-observation imputation minus/plus {config["imputation_margin_fraction"]:.0%} of observed valid range; this is a **heuristic**, with failed observations excluded until valid data exist. Imputed values never become reported results or noise estimates. A feasibility classifier is documented as an alternative but is not selected by this backend adapter.
 
 ## Component audit
 
@@ -207,7 +253,7 @@ Pre-evaluation constraints are evaluated before the evaluator subprocess. Steppe
 
 {citation_section}
 
-No outside-catalog method is selected. The catalog remains unchanged at generation time. `--use-catalog-fallback` switches the generated harness to its conservative catalog configuration.
+No outside-catalog method is selected. The catalog remains unchanged at generation time. `--use-catalog-fallback` selects TPE.
 
 ## Hardware and validity scope
 
@@ -223,13 +269,13 @@ Hardware context: `{profile.hardware_context.model_dump_json(exclude_none=True)}
 
 ## Safe execution settings
 
-The generated config caps the study at {config["hard_caps"]["budget_trials"]} trials, {config["hard_caps"]["wall_time_seconds"]} seconds, and {config["hard_caps"]["per_trial_timeout_seconds"]} seconds per trial. Builds default to at most {config["max_build_jobs"]} jobs and commands use `nice` {config["nice"]}. CPU pinning is optional and unset. Review `config.yaml` and the evaluator command before using `--mode real`. Builds should use an isolated source copy/worktree and a parameter-keyed cache; the generic command-only runner will not edit or build a host tree for you.
+The trial budget counts all proposals, including rejected ones. The generated config caps the study at {config["hard_caps"]["budget_trials"]} trials, {config["hard_caps"]["wall_time_seconds"]} seconds, and {config["hard_caps"]["per_trial_timeout_seconds"]} seconds per trial. Builds default to at most {config["max_build_jobs"]} jobs and commands use `nice` {config["nice"]}. CPU pinning is optional and unset. Review `config.yaml` and the evaluator command before using `--mode real`. Builds should use an isolated source copy/worktree and a parameter-keyed cache; the generic command-only runner will not edit or build a host tree for you.
 """
     (dest / "PLAN.md").write_text(plan_md, encoding="utf-8")
     input_paths = inputs or [brief_path]
     hashes = {str(path): _hash(path) for path in _input_files(input_paths)}
     libraries = {}
-    for distribution in ("pydantic", "PyYAML", "Jinja2", "typer", "rich", "numpy", "scipy"):
+    for distribution in ("pydantic", "PyYAML", "typer", "rich", "numpy", "scipy", "torch", "httpx"):
         try:
             libraries[distribution] = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
@@ -247,7 +293,10 @@ The generated config caps the study at {config["hard_caps"]["budget_trials"]} tr
         "fired_rules": fired,
         "dropped_suggestions": dropped_suggestions,
         "retrieved_sources": [],
-        "llm_call_metadata": None,
+        "profile": profile.model_dump(mode="json"),
+        "component_checks": checks,
+        "study": study,
+        "llm_call_metadata": llm_metadata,
         "planner": planner,
         "seed": config["seed"],
     }
@@ -255,17 +304,37 @@ The generated config caps the study at {config["hard_caps"]["budget_trials"]} tr
         json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     (dest / "README.md").write_text(
-        """# Generated Bayesmith harness
+        f"""# Generated Bayesmith harness
 
-Review `PLAN.md` and edit `config.yaml` before running. Synthetic validation:
+Source brief `{Path(brief_path).name}` • {profile.problem}
+
+Review [PLAN.md](PLAN.md) first. Confirm the baseline, bounds, constraints, objective direction
+and assumptions in [config.yaml](config.yaml). Keep separate directories for synthetic and real studies.
 
 ```sh
-python -m pip install 'optuna==5.0.0'
+python -m pip install 'optuna==5.0.0' PyYAML{" scipy torch" if config["sampler"] == "GPSampler" else ""}
 python run_study.py --mode synthetic
 python verify.py --mode synthetic
 ```
 
-Real evaluation requires a configured evaluator command and an isolated build/copy strategy. The runner uses subprocess timeouts, records `trials.jsonl`, enforces configured caps, and does not import the target library. It never modifies the source tree.
+For a fresh real bundle set `evaluator.command` to an argument list in a trusted isolated
+`evaluator.cwd`. Map parameters explicitly using `parameter_env` (parameter to environment name).
+The benchmark must check correctness and print a finite number or JSON with `status` and `objective`
+on its last line. Aggregate workloads there. Commands run with your permissions.
+For `build_per_trial`, set `build_command`, list source files in `build_inputs` and use
+`{{artifact}}` as build output and benchmark executable. Use `{{P}}` etc. for arguments.
+Update `runtime_env` or use a fresh bundle when toolchain or external dependencies change.
+
+```sh
+python run_study.py --mode real
+python verify.py --mode real
+```
+
+Inspect `trials.jsonl`, Optuna storage in `study.db`, and `VERIFICATION_REPORT.md`.
+For more trials raise the top-level `budget_trials` within the cap, then run
+`python run_study.py --mode real --resume` (use `synthetic` for a synthetic study).
+Rerun verification. Resume preserves observations but can change the suggestion sequence.
+Confirm any real candidate independently on held-out workloads.
 """,
         encoding="utf-8",
     )

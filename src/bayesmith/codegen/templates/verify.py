@@ -1,4 +1,4 @@
-"""Statistical confirmation and verification reporting from recorded study trials."""
+"""Descriptive reporting from recorded study trials."""
 
 from __future__ import annotations
 
@@ -31,7 +31,9 @@ def _bootstrap_ci(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Verify study trials and generate statistical report.")
+    parser = argparse.ArgumentParser(
+        description="Verify study trials and generate statistical report."
+    )
     parser.add_argument("--mode", choices=["synthetic", "real"], default="synthetic")
     args = parser.parse_args()
 
@@ -40,9 +42,13 @@ def main() -> None:
         raise SystemExit("Error: trials.jsonl not found. Run run_study.py first.")
 
     rows: list[dict[str, Any]] = [
-        json.loads(line) for line in trials_file.read_text(encoding="utf-8").splitlines() if line.strip()
+        json.loads(line)
+        for line in trials_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
     ]
 
+    if not rows or any(r.get("mode") != args.mode for r in rows):
+        raise SystemExit("No trials or study mode mismatch. Check --mode.")
     status_counts: dict[str, int] = {}
     for r in rows:
         st = str(r.get("status", "UNKNOWN"))
@@ -62,38 +68,23 @@ def main() -> None:
     direction = objectives[0].get("direction", "maximize") if objectives else "maximize"
     maximize = direction == "maximize"
 
-    verification_rounds = int(cfg.get("verification_rounds", 10))
-    # Minimum attainable two-tailed p-value for sign test with R rounds is 2 * (0.5)^R = 2^(1-R)
-    min_attainable_p = 2.0 ** (1 - verification_rounds)
-    regression_tol = float(cfg.get("regression_tolerance_pct", 2.0))
-
-    if len(valid) < 2:
+    if any(r.get("direction") != direction for r in rows):
+        raise SystemExit("Objective direction changed since study")
+    baseline = next((r for r in valid if r["trial_id"] == 0), None)
+    if len(valid) < 2 or baseline is None:
         outcome = "INSUFFICIENT_VALID_TRIALS"
-        body = "At least two valid trials (including baseline) are required for statistical confirmation."
+        body = "A valid baseline and another valid trial are required for comparison."
     else:
-        baseline = next((r for r in valid if r.get("trial_id") == 0 or r.get("is_baseline")), valid[0])
-        best = (max if maximize else min)(valid, key=lambda r: float(r["objective"]))
-
+        best = (max if maximize else min)(valid, key=lambda r: r["objective"])
         base_val = float(baseline["objective"])
         best_val = float(best["objective"])
-
-        denom = max(abs(base_val), 1e-12)
-        pct_gain = ((best_val - base_val) / denom * 100.0) if maximize else ((base_val - best_val) / denom * 100.0)
-
-        # Empirical bootstrap over observed valid evaluations relative to baseline
-        # Resample valid trials to estimate uncertainty on percentage difference
-        gains = [
-            (((float(r["objective"]) - base_val) / denom * 100.0) if maximize else ((base_val - float(r["objective"])) / denom * 100.0))
-            for r in valid
-        ]
-        ci_lo, ci_hi = _bootstrap_ci(gains, n_bootstraps=2000, seed=int(cfg.get("seed", 2026)))
-
-        if pct_gain <= 0.0 or (ci_lo <= 0.0 <= ci_hi and pct_gain < regression_tol):
-            outcome = "NO_SIGNIFICANT_GAIN"
-        elif args.mode == "real":
-            outcome = "STATISTICALLY_SIGNIFICANT_IMPROVEMENT" if ci_lo > 0 else "INCONCLUSIVE_GAIN"
-        else:
-            outcome = "PROMISING_GAIN_REQUIRES_REAL_PAIRED_RUNS" if pct_gain > 0 else "NO_SIGNIFICANT_GAIN"
+        delta = (best_val - base_val) * (1 if maximize else -1)
+        relative = (
+            f"{delta / base_val:+.3%}" if base_val > 0 else "omitted for nonpositive baseline"
+        )
+        gains = [(r["objective"] - base_val) * (1 if maximize else -1) for r in valid]
+        ci_lo, ci_hi = _bootstrap_ci(gains, seed=int(cfg["seed"]))
+        outcome = "OBSERVED_GAIN_REQUIRES_CONFIRMATION" if delta > 0 else "NO_OBSERVED_GAIN"
 
         # Compare baseline vs best parameters
         param_rows = []
@@ -106,9 +97,9 @@ def main() -> None:
 
         body = f"""### Summary Metrics
 
-| Metric | Baseline | Best Trial (#{best.get('trial_id', '—')}) | Delta |
+| Metric | Baseline | Best Trial (#{best.get("trial_id", "—")}) | Gain in objective units |
 |---|---|---|---|
-| Objective ({direction}) | `{base_val:.6g}` | `{best_val:.6g}` | **{pct_gain:+.3f}%** |
+| Objective ({direction}) | `{base_val:.6g}` | `{best_val:.6g}` | **{delta:+.6g}** |
 
 ### Parameter Configurations
 
@@ -116,21 +107,20 @@ def main() -> None:
 |---|---|---|
 {param_table}
 
-### Statistical Evaluation
-- **Observed Change:** {pct_gain:+.3f}%
-- **Bootstrap 95% Confidence Interval:** [{ci_lo:.3f}%, {ci_hi:.3f}%]
-- **Configured Regression Tolerance:** {regression_tol:.1f}%
-- **Verification Protocol:** Interleaved paired ABBA/BAAB rounds (R = {verification_rounds})
-- **Minimum Attainable p-value for R={verification_rounds}:** p = {min_attainable_p:.5f}
+### Descriptive summary
+- Relative improvement is {relative}.
+- Illustrative 95% bootstrap interval for the mean gain across valid trials in objective units is [{ci_lo:.6g}, {ci_hi:.6g}].
 """
 
     status_breakdown = ", ".join(f"`{k}`: {v}" for k, v in sorted(status_counts.items()))
     hw_info = profile.get("hardware_context", {})
     env_scope = profile.get("environment_scope", [])
 
-    report = f"""# Verification Report: {profile.get('problem', 'Optimization Study')}
+    report = f"""# Verification Report: {profile.get("problem", "Optimization Study")}
 
-**Final Outcome:** `{outcome}`
+**Mode** `{args.mode}` • **Sampler** `{rows[0]["sampler"]}`
+
+**Outcome** `{outcome}`
 
 {body}
 
@@ -140,17 +130,21 @@ Total Trials: {len(rows)} | Valid Trials: {len(valid)} | Breakdown: {status_brea
 > **Note on Imputation:** Imputed trials and constraint rejections are preserved in study logs for optimizer continuity but strictly excluded from valid performance calculations.
 
 ### Hardware & Environment Scope
-- **CPU Model:** {hw_info.get('cpu_model', 'unspecified')}
-- **L2 Cache per core:** {hw_info.get('l2_per_core_bytes', 'unspecified')} bytes
-- **L3 Sharing Domain Cache:** {hw_info.get('l3_bytes_per_sharing_domain', 'unspecified')} bytes
-- **Environment Scope:** {"; ".join(env_scope) if env_scope else 'Not specified'}
+- **CPU Model:** {hw_info.get("cpu_model") or "unspecified"}
+- **L2 Cache per core:** {hw_info.get("l2_per_core_bytes") or "unspecified"} bytes
+- **L3 Sharing Domain Cache:** {hw_info.get("l3_bytes_per_sharing_domain") or "unspecified"} bytes
+- **Environment Scope:** {"; ".join(env_scope) if env_scope else "Not specified"}
 
 ### Verification Discipline
+Bootstrap resampling of observed trials is an illustrative structural check.
+Adaptive trials are different configurations. The interval does not measure uncertainty
+in the selected winner or establish statistical significance. No fresh evaluations or
+paired ABBA/BAAB rounds were performed. Paired verification is planned.
 {
-"Synthetic mode is a structural and wiring verification check. It verifies candidate generation, pre-eval constraint filtering, failure imputation, and out-of-process execution. It does not provide empirical runtime evidence."
-if args.mode == "synthetic"
-else "Real verification performed with isolated evaluator execution."
-}
+        "Synthetic mode is a structural and wiring verification check. It verifies candidate generation, pre-eval constraint filtering, failure imputation, and out-of-process execution. It does not provide empirical runtime evidence."
+        if args.mode == "synthetic"
+        else "Repeat the real benchmark independently before adopting a configuration."
+    }
 """
     Path("VERIFICATION_REPORT.md").write_text(report, encoding="utf-8")
     print(outcome)
