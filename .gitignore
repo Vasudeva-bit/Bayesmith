@@ -9,3 +9,6 @@ trials.jsonl
 build_cache/
 dist/
 *.egg-info/
+
+# Local generated harnesses and experiment results
+/outputs/

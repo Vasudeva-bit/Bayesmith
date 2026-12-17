@@ -16,14 +16,32 @@ bayesmith --version
 bayesmith example list
 bayesmith validate-brief --brief examples/openblas_gemm_pqr/brief.md
 bayesmith generate --brief examples/openblas_gemm_pqr/brief.md \
-  --code examples/openblas_gemm_pqr/fixtures --out ./gemm-harness
-cat gemm-harness/PLAN.md
-bayesmith check-harness gemm-harness
+  --code examples/openblas_gemm_pqr/fixtures --out outputs/gemm-harness
+cat outputs/gemm-harness/PLAN.md
+bayesmith check-harness outputs/gemm-harness
 ```
 
-The smoke check runs synthetic trials in a temporary copy. To keep synthetic results,
-run `python run_study.py --mode synthetic` and `python verify.py --mode synthetic`
-from a dedicated bundle. Give each study its own directory.
+The repository ignores `outputs/`. Keep each study in its own directory there.
+If you already generated the harness, skip generation and reuse that directory.
+
+The smoke check runs up to five synthetic trials in a temporary copy. Repeating
+it starts over. To keep results and run up to 200 total proposals, use the
+following commands from the repository root. The edit changes only the top-level
+trial budget. The fixed hard cap stays in place.
+
+```sh
+(
+  cd outputs/gemm-harness &&
+  sed -i 's/^budget_trials: 80$/budget_trials: 200/' config.yaml &&
+  python run_study.py --mode synthetic --resume &&
+  python verify.py --mode synthetic &&
+  cat VERIFICATION_REPORT.md
+)
+```
+
+For additional trials, increase `budget_trials` again and rerun the study with
+`--resume`. Rejected proposals count toward the budget. A synthetic score gain
+demonstrates the search process and says nothing about actual GEMM throughput.
 
 ## Talk demo with a real compiler
 
@@ -32,8 +50,10 @@ The example helper copies the C source into the fresh harness and configures eig
 proposals. Review its commands before running.
 
 ```sh
-python examples/openblas_gemm_pqr/configure_demo.py gemm-harness
-cd gemm-harness
+bayesmith generate --brief examples/openblas_gemm_pqr/brief.md \
+  --code examples/openblas_gemm_pqr/fixtures --out outputs/gemm-real
+python examples/openblas_gemm_pqr/configure_demo.py outputs/gemm-real
+cd outputs/gemm-real
 cat config.yaml
 python run_study.py --mode real
 python verify.py --mode real
@@ -61,10 +81,11 @@ For a talk without network access, try the included prose and example model resp
 Use the exported prompt with your preferred model to replace the sample JSON.
 
 ```sh
-bayesmith prompt --brief examples/prose/brief.md > prompt.txt
+mkdir -p outputs
+bayesmith prompt --brief examples/prose/brief.md > outputs/prompt.txt
 bayesmith generate --brief examples/prose/brief.md --planner llm --local-only \
-  --llm-json examples/prose/response.json --out ./prose-study
-bayesmith check-harness ./prose-study
+  --llm-json examples/prose/response.json --out outputs/prose-study
+bayesmith check-harness outputs/prose-study
 ```
 
 For a live OpenAI-compatible Chat Completions endpoint, install the optional client
@@ -78,7 +99,7 @@ HTTPS or loopback HTTP, disables redirects, and sends the key as a bearer token.
 ```sh
 python -m pip install -e '.[optuna,llm]'
 bayesmith generate --brief examples/prose/brief.md --planner llm \
-  --model "$MODEL" --endpoint "$CHAT_URL" --out ./api-study
+  --model "$MODEL" --endpoint "$CHAT_URL" --out outputs/api-study
 ```
 
 ## Brief format
