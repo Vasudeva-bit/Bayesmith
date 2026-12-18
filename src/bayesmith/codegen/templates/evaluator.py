@@ -9,10 +9,12 @@ import math
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -32,11 +34,12 @@ def _run_single_command(
     timeout_s: float,
     nice: int = 10,
     cpu_affinity: str | None = None,
+    standalone: bool = True,
 ) -> tuple[int, str, str, float]:
     """Execute command in the evaluator process group with optional CPU affinity and nice level."""
     cmd = list(command)
     if cpu_affinity:
-        cmd = ["taskset", "-c", str(cpu_affinity)] + cmd
+        cmd = ["taskset", "-c", str(cpu_affinity), *cmd]
 
     start = time.monotonic()
     try:
@@ -49,14 +52,19 @@ def _run_single_command(
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            # Stay in the evaluator process group so the runner can kill descendants.
+            start_new_session=standalone,
         )
         try:
             stdout, stderr = process.communicate(timeout=timeout_s)
             elapsed = time.monotonic() - start
             return process.returncode, stdout, stderr, elapsed
         except subprocess.TimeoutExpired:
-            process.kill()
+            if standalone:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()  # The runner also cleans the evaluator session.
+
             process.wait()
             return -999, "", "Command timed out", time.monotonic() - start
     except (OSError, subprocess.SubprocessError) as exc:
@@ -66,6 +74,7 @@ def _run_single_command(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Subprocess evaluation runner.")
     parser.add_argument("--trial-json", required=True, help="Path to trial input JSON.")
+    parser.add_argument("--deadline", type=float, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     trial = json.loads(Path(args.trial_json).read_text(encoding="utf-8"))
@@ -94,7 +103,9 @@ def main() -> int:
 
     ev = cfg.get("evaluator", {})
     mode = ev.get("mode", "command_only")
-    timeout_s = float(cfg.get("per_trial_timeout_seconds", 3600))
+    deadline = time.monotonic() + float(cfg["per_trial_timeout_seconds"])
+    if args.deadline is not None:
+        deadline = min(deadline, args.deadline)
     nice = int(cfg.get("nice", 10))
     cpu_affinity = cfg.get("cpu_affinity")
     repeats = max(1, int(cfg.get("repeats", 1)))
@@ -108,14 +119,16 @@ def main() -> int:
     for name, variable in ev.get("parameter_env", {}).items():
         env[variable] = str(params[name])
     jobs = str(cfg["max_build_jobs"])
-    env.update(CMAKE_BUILD_PARALLEL_LEVEL=jobs, MAKEFLAGS="-j" + jobs)
+    build_env = dict(env, CMAKE_BUILD_PARALLEL_LEVEL=jobs, MAKEFLAGS="-j" + jobs)
 
-    def finish(status, error=""):
+    def finish(status: str, error: str = "") -> int:
         result.update(status=status, error_message=error[-2000:])
         print(json.dumps(result, sort_keys=True, allow_nan=False))
         return 0
 
-    def run(argv, artifact=None):
+    def run(
+        argv: list[str], artifact: Path | None = None, *, build: bool = False
+    ) -> tuple[int, str, str, float]:
         replacements = {
             **params,
             "jobs": jobs,
@@ -125,7 +138,18 @@ def main() -> int:
         if artifact:
             replacements["artifact"] = str(artifact)
         cmd = [re.sub(r"{(\w+)}", lambda m: str(replacements.get(m[1], m[0])), arg) for arg in argv]
-        return _run_single_command(cmd, cwd, env, timeout_s, nice, cpu_affinity)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return -999, "", "Trial deadline exceeded", 0.0
+        return _run_single_command(
+            cmd,
+            cwd,
+            build_env if build else env,
+            remaining,
+            nice,
+            cpu_affinity,
+            standalone=args.deadline is None,
+        )
 
     artifact = None
     if mode == "build_per_trial":
@@ -135,27 +159,37 @@ def main() -> int:
         ]
         key = _param_hash({"params": params, "evaluator": ev, "inputs": hashes, "jobs": jobs})
         folder = Path("build_cache").resolve() / key
-        folder.mkdir(parents=True, exist_ok=True)
+        folder.parent.mkdir(parents=True, exist_ok=True)
         artifact = folder / "benchmark"
         if artifact.is_file():
             result["cache_hit"] = True
         else:
-            temporary = folder / f"building-{os.getpid()}"
-            ret, _, err, elapsed = run(ev["build_command"], temporary)
-            result["build_seconds"] = elapsed
-            if ret or not temporary.is_file():
+            temporary = folder.parent / f".building-{os.getpid()}"
+            try:
+                ret, _, err, elapsed = run(ev["build_command"], temporary, build=True)
+                result["build_seconds"] = elapsed
+                if ret or not temporary.is_file():
+                    return finish(
+                        "TIMEOUT" if ret == -999 else "BUILD_FAIL", err or "Missing build artifact"
+                    )
+                folder.mkdir(exist_ok=True)
+                temporary.replace(artifact)
+            finally:
                 temporary.unlink(missing_ok=True)
-                return finish(
-                    "TIMEOUT" if ret == -999 else "BUILD_FAIL", err or "Missing build artifact"
-                )
-            temporary.replace(artifact)
 
     scores = []
     for i in range(warmup + repeats):
         ret, stdout, stderr, elapsed = run(ev["command"], artifact)
         result["benchmark_seconds"] += elapsed
         if ret:
-            status = "TIMEOUT" if ret == -999 else "SEGFAULT" if ret == -11 else "BUILD_FAIL"
+            if ret == -999:
+                status = "TIMEOUT"
+            elif ret in (-signal.SIGSEGV, 128 + signal.SIGSEGV):
+                status = "SEGFAULT"
+            elif ret < 0 or ret in (132, 134, 135, 136):
+                status = "CRASH"
+            else:
+                status = "RUNTIME_FAIL"
             return finish(status, stderr or f"Command exited with {ret}")
         try:
             line = stdout.strip().splitlines()[-1]
@@ -166,7 +200,14 @@ def main() -> int:
             if isinstance(data, dict):
                 status = data.get("status", "OK")
                 if status != "OK":
-                    if status not in ("SEGFAULT", "TIMEOUT", "BUILD_FAIL", "CORRECTNESS_FAIL"):
+                    if status not in (
+                        "SEGFAULT",
+                        "CRASH",
+                        "RUNTIME_FAIL",
+                        "TIMEOUT",
+                        "BUILD_FAIL",
+                        "CORRECTNESS_FAIL",
+                    ):
                         status = "CORRECTNESS_FAIL"
                     return finish(
                         status, str(data.get("error_message", "benchmark rejected result"))

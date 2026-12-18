@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 TrialStatus = Literal[
     "OK",
     "BUILD_FAIL",
+    "CRASH",
+    "RUNTIME_FAIL",
     "SEGFAULT",
     "TIMEOUT",
     "CORRECTNESS_FAIL",
@@ -45,3 +47,15 @@ class TrialResult(StrictModel):
     benchmark_seconds: float = 0.0
     cache_hit: bool = False
     error_message: str = ""
+
+
+class TrialRecord(TrialResult):
+    """Persisted trial result with optimizer-only fields and study identity."""
+
+    proposal_source: str
+    mode: Literal["real", "synthetic"]
+    study_hash: str
+    direction: Literal["maximize", "minimize"]
+    sampler: str
+    imputed: bool = False
+    imputed_objective: float | None = None

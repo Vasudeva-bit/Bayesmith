@@ -42,11 +42,21 @@ def main() -> None:
     if not trials_file.is_file():
         raise SystemExit("Error: trials.jsonl not found. Run run_study.py first.")
 
-    rows: list[dict[str, Any]] = [
-        json.loads(line)
-        for line in trials_file.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    rows: list[dict[str, Any]] = []
+    required = {"trial_id", "mode", "study_hash", "status", "sampler", "params", "direction"}
+    for number, line in enumerate(trials_file.read_text(encoding="utf-8").splitlines(), 1):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            raise SystemExit(f"Corrupt trials.jsonl at line {number}") from None
+        if (
+            not isinstance(row, dict)
+            or not required.issubset(row)
+            or not isinstance(row["params"], dict)
+            or not isinstance(row["study_hash"], str)
+        ):
+            raise SystemExit(f"Corrupt trials.jsonl at line {number}")
+        rows.append(row)
 
     if not rows or any(r.get("mode") != args.mode for r in rows):
         raise SystemExit("No trials or study mode mismatch. Check --mode.")

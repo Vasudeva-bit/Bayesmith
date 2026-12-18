@@ -13,24 +13,33 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import optuna
 import yaml
-from expressions import safe_expression
-from failures import impute_failure
+
+if TYPE_CHECKING:
+    from bayesmith.expressions import safe_expression
+    from bayesmith.planner.failures import impute_failure
+else:
+    from expressions import safe_expression
+    from failures import impute_failure
+
+Record = dict[str, Any]
 
 
-def valid(params, constraints, environment):
+def valid(params: Record, constraints: list[Record], environment: Record) -> bool:
     namespace = {**environment, **params}
     try:
         return all(safe_expression(c["expression"], namespace) for c in constraints)
-    except ArithmeticError:
+    except (ArithmeticError, ValueError, TypeError):
         return False
 
 
-def suggest(trial, profile):
-    params = {}
+def suggest(trial: optuna.Trial, profile: Record) -> Record:
+    params: Record = {}
     for p in profile["parameters"]:
         name, kind = p["name"], p["type"]
         if kind in ("integer", "stepped_integer"):
@@ -46,7 +55,8 @@ def suggest(trial, profile):
     return params
 
 
-def invoke(params, trial_id, seed, synthetic, timeout_s):
+def invoke(params: Record, trial_id: int, seed: int, synthetic: bool, timeout_s: float) -> Record:
+    deadline = time.monotonic() + timeout_s
     data = {
         "trial_id": trial_id,
         "params": params,
@@ -59,32 +69,48 @@ def invoke(params, trial_id, seed, synthetic, timeout_s):
         filename = f.name
     try:
         proc = subprocess.Popen(
-            [sys.executable, "evaluator.py", "--trial-json", filename],
+            [sys.executable, "evaluator.py", "--trial-json", filename, "--deadline", str(deadline)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
         )
         try:
-            out, err = proc.communicate(timeout=timeout_s)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
-            if isinstance(exc, KeyboardInterrupt):
-                raise
+            out, err = proc.communicate(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
             return {"status": "TIMEOUT", "error_message": "runner timeout"}
+        finally:
+            # The evaluator and its descendants share a private session. Also
+            # reap workers left behind after a command exits or times out.
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            (Path("build_cache") / f".building-{proc.pid}").unlink(missing_ok=True)
         if proc.returncode != 0:
-            return {"status": "BUILD_FAIL", "error_message": err[-2000:]}
-        return json.loads(out.strip().splitlines()[-1])
+            return {"status": "RUNTIME_FAIL", "error_message": err[-2000:]}
+        try:
+            response = json.loads(out)
+            if isinstance(response, dict) and "status" in response:
+                return response
+        except ValueError:
+            pass
+        return {"status": "RUNTIME_FAIL", "error_message": "Invalid evaluator response"}
     finally:
         Path(filename).unlink(missing_ok=True)
 
 
-def exploration_point(profile, constraints, environment, seen, seed):
+def exploration_point(
+    profile: Record,
+    constraints: list[Record],
+    environment: Record,
+    seen: set[tuple[tuple[str, Any], ...]],
+    seed: int,
+) -> Record | None:
     """Break a rejection streak with one bounded, seeded feasible draw."""
     rng = random.Random(seed)
     for _ in range(128):
-        point = {}
+        point: Record = {}
+        value: Any
         for p in profile["parameters"]:
             kind = p["type"]
             if kind in ("integer", "stepped_integer"):
@@ -105,7 +131,7 @@ def exploration_point(profile, constraints, environment, seen, seed):
     return None
 
 
-def check_baseline(parameters, baseline):
+def check_baseline(parameters: list[Record], baseline: Record) -> None:
     if set(baseline) != {p["name"] for p in parameters}:
         raise SystemExit("Baseline must supply exactly the declared parameters")
     for p in parameters:
@@ -130,14 +156,81 @@ def check_baseline(parameters, baseline):
             raise SystemExit(f"Invalid baseline for {p['name']}")
 
 
-def main():
+def check_evaluator(ev: Record, baseline: Record) -> None:
+    if not isinstance(ev.get("cwd"), str) or not Path(ev["cwd"]).is_dir():
+        raise SystemExit("evaluator.cwd must be an existing directory")
+    for name in ("runtime_env", "parameter_env"):
+        mapping = ev.get(name, {})
+        if not isinstance(mapping, dict) or not all(
+            isinstance(k, str)
+            and k
+            and "=" not in k
+            and "\0" not in k
+            and isinstance(v, str)
+            and "\0" not in v
+            for k, v in mapping.items()
+        ):
+            raise SystemExit(f"evaluator.{name} must map strings to strings")
+    for param, var in ev.get("parameter_env", {}).items():
+        if param not in baseline or not var or "=" in var:
+            raise SystemExit(f"Invalid evaluator.parameter_env mapping for {param}")
+    inputs = ev.get("build_inputs", [])
+    if not isinstance(inputs, list) or not all(isinstance(x, str) for x in inputs):
+        raise SystemExit("evaluator.build_inputs must be a list of paths")
+
+
+def matches_trial(trial: optuna.trial.FrozenTrial, row: Record) -> bool:
+    """Compare the stored optimizer value against the correct log field."""
+    if trial.number != row.get("trial_id") or trial.params != row.get("params"):
+        return False
+    observed = row.get("objective")
+    penalty = row.get("imputed_objective")
+    imputed = row.get("imputed", False)
+    if not isinstance(row.get("status"), str) or type(imputed) is not bool:
+        return False
+    if row["status"] == "OK":
+        if imputed or penalty is not None:
+            return False
+        value = observed
+    elif observed is not None:
+        return False
+    elif imputed:
+        value = penalty
+    else:
+        return penalty is None and trial.state == optuna.trial.TrialState.FAIL
+    return (
+        trial.state == optuna.trial.TrialState.COMPLETE
+        and type(value) in (float, int)
+        and trial.value == value
+    )
+
+
+def main() -> None:
+    if os.name != "posix":
+        raise SystemExit("The study runner requires POSIX process groups (Linux or WSL).")
+    import fcntl
+
+    with Path("config.yaml").open("rb") as config:
+        try:
+            fcntl.flock(config, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Another study is already running in this bundle.") from None
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        try:
+            run_study(yaml.safe_load(config))
+        except KeyboardInterrupt:
+            raise SystemExit(
+                "Study interrupted. Use --resume to retry the pending trial."
+            ) from None
+
+
+def run_study(cfg: Record) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["synthetic", "real"], default="synthetic")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--budget", type=int, help="Override total proposals including previous trials")
     ap.add_argument("--use-catalog-fallback", action="store_true")
     args = ap.parse_args()
-    cfg = yaml.safe_load(Path("config.yaml").read_text())
     if args.budget is not None:
         cfg["budget_trials"] = args.budget
     profile = cfg["profile"]
@@ -163,6 +256,7 @@ def main():
             raise SystemExit(f"Invalid {key}, expected an integer in [{low}, {high}]")
     ev = cfg["evaluator"]
     if args.mode == "real":
+        check_evaluator(ev, cfg["baseline"])
         if (
             not ev.get("command")
             or not isinstance(ev["command"], list)
@@ -172,7 +266,8 @@ def main():
         if ev["mode"] not in ("build_per_trial", "command_only", "runtime_env_hook"):
             raise SystemExit("Unknown evaluator mode")
         if ev["mode"] == "build_per_trial" and (
-            not isinstance(ev["build_command"], list)
+            not isinstance(ev.get("build_command"), list)
+            or not all(isinstance(arg, str) for arg in ev["build_command"])
             or not all(
                 any("{artifact}" in arg for arg in ev[k]) for k in ("command", "build_command")
             )
@@ -181,15 +276,35 @@ def main():
     baseline = cfg["baseline"]
     check_baseline(profile["parameters"], baseline)
     constraints = profile.get("pre_eval_constraints", [])
-    env = cfg.get("constraint_environment", {})
+    env = dict(cfg.get("constraint_environment", {}))
+    for k, v in list(env.items()):
+        if not isinstance(k, str):
+            raise SystemExit("Constraint environment names must be strings")
+        if k.lower() == "l3_aggregate_bytes":
+            raise SystemExit("Use per-domain L3, not aggregate L3 in constraints.")
+        if k.upper() in env and env[k.upper()] != v:
+            raise SystemExit(f"Conflicting constraint environment values for {k}")
+        env[k.upper()] = v
+    for c in constraints:
+        try:
+            safe_expression(c["expression"], {**env, **baseline})
+        except (TypeError, ValueError, ArithmeticError, SyntaxError) as exc:
+            raise SystemExit(f"Invalid constraint {c['name']}: {exc}") from None
     if not valid(baseline, constraints, env):
         raise SystemExit("Baseline violates a pre-evaluation constraint. Check config.yaml.")
     db, log = Path("study.db"), Path("trials.jsonl")
-    if db.exists() != log.exists():
+    if log.exists() and not db.exists():
         raise SystemExit("Incomplete study files. Recover the matching database and log.")
     if db.exists() and not args.resume:
         raise SystemExit("Study exists. Use --resume or a fresh bundle.")
-    rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    try:
+        rows: list[Record] = (
+            [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        )
+    except ValueError:
+        raise SystemExit(
+            "Corrupt trials.jsonl. Restore the matching log before resuming."
+        ) from None
     fallback = args.use_catalog_fallback or cfg.get("use_catalog_fallback")
     sampler_name = "TPESampler" if fallback else cfg["sampler"]
     identity = {k: v for k, v in cfg.items() if k != "budget_trials"}
@@ -209,15 +324,18 @@ def main():
             for name in ev.get("build_inputs", [])
         ]
     fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    if any(not isinstance(row, dict) for row in rows):
+        raise SystemExit("Corrupt trials.jsonl. Expected a JSON object per line.")
     if any(r.get("study_hash") != fingerprint for r in rows):
         raise SystemExit("Study mode, inputs or configuration changed. Use a fresh bundle.")
-    kwargs = {"seed": cfg["seed"] + len(rows), "n_startup_trials": cfg["n_startup_trials"]}
+    sampler: optuna.samplers.BaseSampler
+    kwargs: Record = {"seed": cfg["seed"] + len(rows), "n_startup_trials": cfg["n_startup_trials"]}
     if sampler_name == "GPSampler":
         try:
             import scipy  # noqa: F401
             import torch
         except ImportError:
-            raise SystemExit("Install torch and scipy or use --use-catalog-fallback")
+            raise SystemExit("Install torch and scipy or use --use-catalog-fallback") from None
         torch.set_num_threads(1)
         sampler = optuna.samplers.GPSampler(**kwargs)
     elif sampler_name == "TPESampler":
@@ -237,21 +355,32 @@ def main():
         study.set_user_attr("fingerprint", fingerprint)
     if study.user_attrs.get("fingerprint") != fingerprint:
         raise SystemExit("Database belongs to another study configuration")
+    # Only retry a single trailing unfinished trial after validating the entire
+    # persisted prefix. Never silently discard a completed or mismatched row.
+    pending = None
+    if len(history) == len(rows) + 1 and history[-1].state in (
+        optuna.trial.TrialState.WAITING,
+        optuna.trial.TrialState.RUNNING,
+    ):
+        pending = history[-1]
+        history = history[:-1]
     if len(history) != len(rows) or any(
-        trial.number != row.get("trial_id")
-        or trial.params != row.get("params")
-        or trial.value != row.get("imputed_objective", row.get("objective"))
-        or not trial.state.is_finished()
-        for trial, row in zip(history, rows)
+        not matches_trial(trial, row)
+        or row.get("mode") != args.mode
+        or row.get("direction") != direction
+        or row.get("sampler") != sampler_name
+        for trial, row in zip(history, rows, strict=True)
     ):
         raise SystemExit(
             "Database and trial log disagree. Inspect interrupted study before continuing."
         )
+    if pending is not None and len(rows) >= cfg["budget_trials"]:
+        raise SystemExit("Increase --budget to include the interrupted trial before resuming.")
     if len(rows) < cfg["budget_trials"]:
         # Do not leave an old winner available once the study changes.
         for stale in ("results.json", "VERIFICATION_REPORT.md"):
             Path(stale).unlink(missing_ok=True)
-    if not rows:
+    if not rows and pending is None:
         study.enqueue_trial(baseline)
     good = [r["objective"] for r in rows if r["status"] == "OK"]
     seen = {tuple(sorted(r["params"].items())) for r in rows}
@@ -262,7 +391,7 @@ def main():
         if time.monotonic() >= deadline:
             break
         source = "baseline" if number == 0 else sampler_name
-        if rows and rows[-1]["status"] in skipped:
+        if pending is None and rows and rows[-1]["status"] in skipped:
             point = exploration_point(profile, constraints, env, seen, cfg["seed"] + number)
             if point:
                 study.enqueue_trial(point)
@@ -270,15 +399,21 @@ def main():
             elif len(rows) >= 3 and all(row["status"] in skipped for row in rows[-3:]):
                 print("No new feasible point found after bounded retries. Review the search space.")
                 break
-        trial = study.ask()
-        params = suggest(trial, profile)
+        if pending is not None and pending.state == optuna.trial.TrialState.RUNNING:
+            params = pending.params
+            check_baseline(profile["parameters"], params)
+            source = "retry"
+        else:
+            params = suggest(study.ask(), profile)
+        pending = None
         if number == 0 and params != baseline:
             raise SystemExit("Baseline outside declared search space")
-        key = tuple(sorted(params.items()))
+        point_key = tuple(sorted(params.items()))
+        record: Record
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             record = {"status": "TIMEOUT", "error_message": "wall budget exhausted"}
-        elif key in seen:
+        elif point_key in seen:
             record = {"status": "DUPLICATE"}
         elif not valid(params, constraints, env):
             record = {"status": "CONSTRAINT_VIOLATION"}
@@ -290,7 +425,7 @@ def main():
                 args.mode == "synthetic",
                 min(cfg["per_trial_timeout_seconds"], remaining),
             )
-        seen.add(key)
+        seen.add(point_key)
         record.update(
             proposal_source=source,
             params=params,
@@ -301,18 +436,23 @@ def main():
             sampler=sampler_name,
         )
         value = record.get("objective")
-        if record["status"] == "OK" and type(value) in (float, int) and math.isfinite(value):
-            study.tell(trial, value)
+        if (
+            record["status"] == "OK"
+            and isinstance(value, (float, int))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        ):
+            study.tell(number, value)
             good.append(value)
         else:
             if record["status"] == "OK":
                 record["status"] = "CORRECTNESS_FAIL"
             record.update(objective=None, imputed=False)
             if not good or record["status"] in skipped:
-                study.tell(trial, state=optuna.trial.TrialState.FAIL)
+                study.tell(number, state=optuna.trial.TrialState.FAIL)
             else:
                 penalty, _ = impute_failure(good, direction, cfg["imputation_margin_fraction"])
-                study.tell(trial, penalty)
+                study.tell(number, penalty)
                 record.update(imputed=True, imputed_objective=penalty)
         with log.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")

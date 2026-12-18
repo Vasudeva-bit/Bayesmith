@@ -100,12 +100,18 @@ def test_budget_resume_and_distinct_measurements(bundle):
     assert "changed" in run(bundle, "--resume", success=False).stderr
 
 
-def test_mismatched_log_rejected(bundle):
+@pytest.mark.parametrize("damage", ["changed", "masked", "missing"])
+def test_mismatched_log_rejected(bundle, damage):
     run(bundle, "--budget", "1")
     log = bundle / "trials.jsonl"
     row = json.loads(log.read_text())
+    if damage == "masked":
+        row["imputed_objective"] = row["objective"]
     row["objective"] = 42
-    log.write_text(json.dumps(row) + "\n")
+    if damage == "missing":
+        log.unlink()
+    else:
+        log.write_text(json.dumps(row) + "\n")
     assert "disagree" in run(bundle, "--resume", success=False).stderr
     assert (bundle / "calls").read_text() == "2\n"
 

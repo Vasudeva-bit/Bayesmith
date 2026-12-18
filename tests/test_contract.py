@@ -16,7 +16,17 @@ def test_trial_input_validation() -> None:
 
 
 def test_trial_result_valid_statuses() -> None:
-    for status in ("OK", "BUILD_FAIL", "SEGFAULT", "TIMEOUT", "CORRECTNESS_FAIL", "CONSTRAINT_VIOLATION"):
+    for status in (
+        "OK",
+        "BUILD_FAIL",
+        "SEGFAULT",
+        "CRASH",
+        "RUNTIME_FAIL",
+        "DUPLICATE",
+        "TIMEOUT",
+        "CORRECTNESS_FAIL",
+        "CONSTRAINT_VIOLATION",
+    ):
         res = TrialResult(trial_id=0, params={"x": 1}, status=status)
         assert res.status == status
 
