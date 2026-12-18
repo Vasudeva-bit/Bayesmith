@@ -9,9 +9,9 @@ from pathlib import Path
 for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ[variable] = "1"
 
-from sktime import __version__
-from sktime.datasets import load_airline
-from sktime.forecasting.naive import NaiveForecaster
+from sktime import __version__  # noqa: E402
+from sktime.datasets import load_airline  # noqa: E402
+from sktime.forecasting.naive import NaiveForecaster  # noqa: E402
 
 
 def score(series, params, cutoff):

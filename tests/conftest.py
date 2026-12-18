@@ -69,13 +69,24 @@ def mixed_profile() -> ProblemProfile:
     return ProblemProfile(
         problem="mixed parameters test",
         parameters=[
-            Parameter(name="learning_rate", type="continuous", bounds=[0.001, 0.1], scale="log", baseline=0.01),
-            Parameter(name="batch_size", type="stepped_integer", bounds=[16, 128], step=16, baseline=32),
-            Parameter(name="optimizer", type="categorical", choices=["adam", "sgd", "rmsprop"], baseline="adam"),
+            Parameter(
+                name="learning_rate",
+                type="continuous",
+                bounds=[0.001, 0.1],
+                scale="log",
+                baseline=0.01,
+            ),
+            Parameter(
+                name="batch_size", type="stepped_integer", bounds=[16, 128], step=16, baseline=32
+            ),
+            Parameter(
+                name="optimizer",
+                type="categorical",
+                choices=["adam", "sgd", "rmsprop"],
+                baseline="adam",
+            ),
         ],
-        pre_eval_constraints=[
-            Constraint(name="batch_cap", expression="batch_size <= 64")
-        ],
+        pre_eval_constraints=[Constraint(name="batch_cap", expression="batch_size <= 64")],
         objectives=[Objective(name="loss", direction="minimize")],
         landscape="mixed_combinatorial",
         budget_trials=20,

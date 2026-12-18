@@ -50,7 +50,8 @@ def main(root):
         cmd = [py, "run_study.py", "--mode", mode]
         run(*cmd, cwd=bundle)
         rows = records(bundle)
-        assert rows[0]["status"] == "OK" and rows[0]["params"] == cfg["baseline"]
+        assert rows[0]["status"] == "OK"
+        assert rows[0]["params"] == cfg["baseline"]
         assert sum(row["status"] == "OK" for row in rows) >= 2, rows
         if mode == "synthetic":
             run(*cmd, "--resume", cwd=bundle)
@@ -59,7 +60,8 @@ def main(root):
             path.write_text(yaml.safe_dump(cfg))
             run(*cmd, "--resume", cwd=bundle)
             resumed = records(bundle)
-            assert len(resumed) == 11 and resumed[:8] == rows
+            assert len(resumed) == 11
+            assert resumed[:8] == rows
         else:
             assert len(list((bundle / "build_cache").glob("*/benchmark"))) >= 2
             assert not rows[0]["cache_hit"]
@@ -67,10 +69,12 @@ def main(root):
                 json.dumps({"params": cfg["baseline"], "trial_id": 0})
             )
             cached = json.loads(run(py, "evaluator.py", "--trial-json", "trial.json", cwd=bundle))
-            assert cached["cache_hit"] and cached["objective"] > 0
+            assert cached["cache_hit"]
+            assert cached["objective"] > 0
         run(py, "verify.py", "--mode", mode, cwd=bundle)
         report = (bundle / "VERIFICATION_REPORT.md").read_text()
-        assert "Bootstrap resampling" in report and "INSUFFICIENT" not in report
+        assert "Bootstrap resampling" in report
+        assert "INSUFFICIENT" not in report
         print(mode, "passed", len(records(bundle)), "trials")
 
 

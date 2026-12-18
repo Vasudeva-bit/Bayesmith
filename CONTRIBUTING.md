@@ -1,22 +1,51 @@
 # Contributing
 
-Contributions are welcome, especially rule/citation reviews, new workload fixtures, generated-harness safety reports, and operating system/hardware coverage. Keep the generator deterministic and offline by default. Never add an uncited method as established or let a generated evaluator edit a host checkout.
+We welcome bug reports, workload examples, rule and citation reviews, and
+tests on new hardware. Please read the [code of conduct](CODE_OF_CONDUCT.md)
+and [security policy](SECURITY.md).
 
-## Development
+The CLI, documented brief fields and generated bundle formats are the v1
+interfaces for users. Python modules are still evolving. Keep planning
+offline by default and leave execution under the engineer's control.
+
+## Run the checks
+
+From a fresh virtual environment on Linux or WSL, run the following commands.
 
 ```sh
 python -m pip install -e '.[dev,optuna,llm]'
-ruff check src tests
+ruff check src tests examples
+ruff format --check src tests examples
 mypy src/bayesmith
-pytest
 bayesmith rules lint
+python -m pytest -ra --cov=bayesmith --cov-fail-under=80
 ```
 
-## Evidence and proposals
+The suite uses temporary directories and fake API responses. It needs no API
+key. Install `.[gp]` to include the optional GP sampler test. To reproduce a
+failure quickly, run a specific file such as `python -m pytest tests/test_runtime.py -x`.
 
-All catalog changes must pass `bayesmith rules lint`. Add a rule-selection test and verify primary sources. For the real build test, run `python tests/e2e_verification.py` with GCC on PATH. Install the optional GP extra to exercise the GPSampler test.
+The coverage gate combines lines and branches for the installed generator.
+Standalone templates are copied into temporary bundles and run in subprocesses,
+outside that percentage. Tests check their outputs, interruption recovery,
+worker cleanup, caching and reporting. Strict type checking includes the templates.
 
+CI runs on pushes and pull requests with Python 3.10 through 3.14. The 3.12 job
+also exercises GP sampling. Separate jobs check the source archive and wheel,
+a core-only install, a compiled GCC benchmark and a real sktime forecast.
+Merge enforcement depends on the repository's required checks.
 
-Use the issue templates for bugs, rule/citation proposals, and benchmarks. Include exact dependency versions, input brief, platform/toolchain fingerprint, and a minimal reproduction. Report negative or inconclusive outcomes too. Rule status should distinguish established evidence, heuristic engineering judgment, and hypothesis.
+## Submit a change
 
-Sponsorship and other support are welcome; no particular form is expected.
+- Include a regression test that demonstrates the previous failure. For a
+  change to generated scripts, exercise a newly generated bundle.
+- Include the commands you ran, the outcome and any compatibility impact.
+  Update the docs and [changelog](CHANGELOG.md) for user-visible changes.
+- For catalog changes, cite primary sources, test rule selection and identify
+  the evidence as established, heuristic or hypothetical.
+- For workload changes, describe the baseline, validity check, environment,
+  dependency versions and resource limits. Report negative results too.
+  Elapsed time and optimization gains vary across machines.
+
+Use the issue templates for bugs, benchmark proposals and catalog suggestions.
+The [README](README.md) includes commands for both real examples.

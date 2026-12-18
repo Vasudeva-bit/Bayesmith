@@ -222,6 +222,20 @@ winner. Paired verification and automated discovery are on the [roadmap](ROADMAP
 
 Use `bayesmith example list` and `bayesmith example copy NAME --out DIR` to copy one.
 
+## Testing and contributing
+
+Run `python -m pip install -e '.[dev,optuna,llm]'` and then
+`python -m pytest -ra --cov=bayesmith --cov-fail-under=80` in a virtual environment.
+[Contributing](CONTRIBUTING.md) describes the checks that run on pull requests,
+including generated harnesses, the compiled GCC example and sktime.
+See the [changelog](CHANGELOG.md) and [security policy](SECURITY.md).
+
+For scripts, `bayesmith validate-brief --brief PATH --json` reports the parsed
+profile, baseline feasibility and proposed rules. Use `bayesmith rules lint --json`
+for catalog counts. Both commands return a nonzero exit code on invalid input.
+An infeasible baseline is a valid profile with `baseline_feasible` set to false.
+The runner refuses to start until the baseline is feasible.
+
 ## Related work
 
 Bayesmith is not the first BO harness generator or autotuner. Optuna provides general-purpose samplers and study storage; BoTorch/Ax provide GP-based optimization tools; SMAC targets algorithm configuration; Kernel Tuner, OpenTuner and ytopt support empirical program/kernel tuning. BaCO focuses on Bayesian compiler optimization. LLAMBO studies LLM-assisted BO, while Honegumi RAG Assistant is a 2025 working paper describing natural-language generation of Ax-based BO code, and 2026 work such as LMABO studies LLM selection of acquisition strategies. These systems have different goals and evidence levels; links below are for context, not a comparative performance claim.
