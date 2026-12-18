@@ -30,6 +30,8 @@ def test_generator_bundle_completeness(cliff_profile: ProblemProfile, tmp_path: 
         "run_study.py",
         "verify.py",
         "synthetic_objective.py",
+        "expressions.py",
+        "failures.py",
         "README.md",
     ]
     for name in expected_files:

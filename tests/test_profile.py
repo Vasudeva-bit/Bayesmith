@@ -17,9 +17,9 @@ def test_profile_rejects_extra_and_bad_steps():
 
 def test_expression_whitelist():
     assert safe_expression("x % 16 == 0 and x * 2 <= limit", {"x": 32, "limit": 64})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unsafe or unsupported"):
         safe_expression("__import__('os').system('true')", {})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unsafe or unsupported"):
         safe_expression("x[0]", {"x": [1]})
 
 

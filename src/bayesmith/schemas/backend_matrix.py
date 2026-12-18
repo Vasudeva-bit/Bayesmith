@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class BackendCapabilities(BaseModel):
     """Capabilities supported by a Bayesian optimization backend."""
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     continuous: bool = True
     stepped_integer: bool | str = True
@@ -29,12 +29,14 @@ class BackendCapabilities(BaseModel):
 class BackendMatrixEntry(BaseModel):
     """Capability specification file entry for a backend."""
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
     backend: str
     capability_matrix_version: str = "1.0"
     tested_package: str | None = None
-    maintenance_status: Literal["maintained", "archived", "unmaintained", "deprecated"] = "maintained"
-    capabilities: BackendCapabilities = Field(default_factory=BackendCapabilities)
+    maintenance_status: Literal["maintained", "archived", "unmaintained", "deprecated"] = (
+        "maintained"
+    )
+    capabilities: BackendCapabilities
     limitations: list[str] = Field(default_factory=list)
     v1_status: str | None = None

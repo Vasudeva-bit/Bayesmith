@@ -11,7 +11,6 @@ from pathlib import Path
 
 import typer
 import yaml
-from pydantic import ValidationError
 from rich.console import Console
 from rich.pretty import Pretty
 
@@ -21,7 +20,8 @@ from bayesmith.codegen.generator import generate
 from bayesmith.ingest.brief_parser import parse_brief
 from bayesmith.ingest.code_scanner import scan_code
 from bayesmith.planner.language import characterize, prompt
-from bayesmith.schemas.catalog import Catalog
+from bayesmith.planner.rule_engine import lint_catalog, plan
+from bayesmith.schemas.profile import constraints_pass
 
 app = typer.Typer(help="Generate auditable Bayesian optimization harnesses.", no_args_is_help=True)
 rules_app = typer.Typer(help="Inspect and lint the method catalog.")
@@ -131,35 +131,47 @@ def export_prompt(
 
 @app.command("validate-brief")
 def validate_brief(
+    as_json: bool = typer.Option(False, "--json"),
     brief: Path = typer.Option(..., "--brief", exists=True, readable=True),
     env: Path | None = typer.Option(None, "--env", exists=True, dir_okay=False),
     notes: Path | None = typer.Option(None, "--notes", exists=True, dir_okay=False),
     code: list[Path] = typer.Option([], "--code", exists=True),
 ) -> None:
     try:
+        constants = scan_code([str(p) for p in code]) if code else None
         profile, _ = parse_brief(
             brief,
-            [str(p) for p in code],
-            notes.read_text() if notes else None,
-            str(env) if env else None,
+            notes=notes.read_text() if notes else None,
+            env_path=str(env) if env else None,
+            scanned_constants=constants,
         )
     except (ValueError, OSError, yaml.YAMLError) as exc:
         raise typer.BadParameter(str(exc)) from None
-    constants = scan_code([str(p) for p in code]) if code else {}
-    console.print(
-        Pretty({"profile": profile.model_dump(mode="json"), "resolved_constants": constants})
-    )
+    info = {
+        "profile": profile.model_dump(mode="json"),
+        "resolved_constants": constants or {},
+        "baseline_feasible": constraints_pass(
+            profile, {p.name: p.initial() for p in profile.parameters}
+        )
+        if profile.parameters
+        else None,
+        "proposed_rules": plan(profile, "optuna"),
+    }
+    if as_json:
+        typer.echo(json.dumps(info))
+    else:
+        console.print(Pretty(info))
 
 
 @app.command("inspect-backends")
 def inspect_backends() -> None:
-    console.print(
+    typer.echo(
         json.dumps({k: inspect_backend(k) for k in ("optuna", "botorch", "smac3")}, indent=2)
     )
 
 
 @app.command("check-harness")
-def check_harness(directory: Path) -> None:
+def check_harness(directory: Path = typer.Argument(..., exists=True, file_okay=False)) -> None:
     if not (directory / "run_study.py").is_file():
         raise typer.BadParameter("not a generated harness directory")
     with tempfile.TemporaryDirectory(prefix="bayesmith-smoke-") as temporary:
@@ -168,7 +180,12 @@ def check_harness(directory: Path) -> None:
             directory,
             smoke_dir,
             ignore=shutil.ignore_patterns(
-                "build_cache", "study.db", "trials.jsonl", "VERIFICATION_REPORT.md", "__pycache__"
+                "results.json",
+                "build_cache",
+                "study.db",
+                "trials.jsonl",
+                "VERIFICATION_REPORT.md",
+                "__pycache__",
             ),
         )
         config_path = smoke_dir / "config.yaml"
@@ -199,26 +216,38 @@ def check_harness(directory: Path) -> None:
         if verify.returncode:
             console.print(verify.stderr[-2000:], style="red")
             raise typer.Exit(verify.returncode)
+        if (
+            not (smoke_dir / "results.json").is_file()
+            or not (smoke_dir / "VERIFICATION_REPORT.md").is_file()
+        ):
+            raise typer.BadParameter(
+                "Verification did not produce results.json and VERIFICATION_REPORT.md"
+            )
         console.print(run.stdout.strip())
         console.print(verify.stdout.strip())
         console.print("Synthetic harness smoke check passed.", style="green")
 
 
 @rules_app.command("lint")
-def rules_lint() -> None:
-    root = Path(__file__).parent / "catalog"
-    methods = yaml.safe_load((root / "methods.yaml").read_text(encoding="utf-8"))["methods"]
-    refs = yaml.safe_load((root / "bibliography.yaml").read_text(encoding="utf-8"))["references"]
-    rules = yaml.safe_load((root / "rules.yaml").read_text(encoding="utf-8"))["rules"]
+def rules_lint(as_json: bool = typer.Option(False, "--json")) -> None:
     try:
-        Catalog.model_validate({"methods": methods, "rules": rules, "references": refs})
-    except (ValidationError, ValueError) as exc:
-        console.print(f"Catalog validation failed:\n{exc}", style="red")
-        raise typer.Exit(1)
-    console.print(
-        f"Catalog valid: {len(methods)} methods, {len(rules)} rules, {len(refs)} references.",
-        style="green",
-    )
+        catalog = lint_catalog()
+    except (OSError, ValueError, yaml.YAMLError, KeyError) as exc:
+        typer.echo(f"Catalog validation failed: {exc}", err=True)
+        raise typer.Exit(1) from None
+    counts = {
+        "methods": len(catalog.methods),
+        "rules": len(catalog.rules),
+        "references": len(catalog.references),
+    }
+    if as_json:
+        typer.echo(json.dumps(counts))
+    else:
+        typer.echo(
+            "Catalog valid: {methods} methods, {rules} rules, {references} references.".format(
+                **counts
+            )
+        )
 
 
 @example_app.command("list")

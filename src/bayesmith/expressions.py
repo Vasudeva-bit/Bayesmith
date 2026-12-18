@@ -71,7 +71,7 @@ def safe_expression(expression: str, values: dict[str, Any]) -> bool:
         if isinstance(node, ast.Compare):
             left = visit(node.left)
             result = True
-            for op, right_node in zip(node.ops, node.comparators):
+            for op, right_node in zip(node.ops, node.comparators, strict=False):
                 if type(op) not in _CMP:
                     raise ValueError("comparison operator not allowed")
                 right = visit(right_node)

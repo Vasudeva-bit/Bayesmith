@@ -29,6 +29,8 @@ def parse_env(source: str | Path | None) -> HardwareContext:
     fields = HardwareContext.model_fields.keys()
     known = {k: v for k, v in data.items() if k in fields}
     extra = {k: v for k, v in data.items() if k not in fields}
+    if "extra" in known and not isinstance(known["extra"], dict):
+        raise yaml.YAMLError("environment extra must contain a mapping")
     if extra:
         known.setdefault("extra", {}).update(extra)
 

@@ -7,6 +7,7 @@ import sys
 
 import pytest
 import yaml
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from bayesmith.cli import app
@@ -66,8 +67,10 @@ def test_offline_import(tmp_path):
     cfg = yaml.safe_load((out / "config.yaml").read_text())
     assert cfg["budget_trials"] == 7
     param = cfg["profile"]["parameters"][0]
-    assert param["provenance"] == "LLM-assumed" and "source_ref" not in param
-    assert "choices" not in param and None not in param.values()
+    assert param["provenance"] == "LLM-assumed"
+    assert "source_ref" not in param
+    assert "choices" not in param
+    assert None not in param.values()
     prov = json.loads((out / "provenance.json").read_text())
     assert prov["llm_call_metadata"]["source"] == "offline"
     assert prov["profile"]["parameters"][0]["baseline"] == 8
@@ -125,7 +128,8 @@ def test_api_review(tmp_path, monkeypatch):
     assert not calls
     result = runner.invoke(app, args, input="y\n")
     assert result.exit_code == 0, result.output
-    assert calls[0]["content"] in result.output and "PRIVATE_CODE" not in result.output
+    assert calls[0]["content"] in result.output
+    assert "PRIVATE_CODE" not in result.output
     assert calls[0]["headers"]["Authorization"] == "Bearer SECRET_TOKEN"
     assert "SECRET_TOKEN" not in result.output
     assert all("SECRET_TOKEN" not in file.read_text() for file in out.iterdir())
@@ -135,13 +139,13 @@ def test_api_review(tmp_path, monkeypatch):
     "bad", [{"step": -1}, {"step": 0.5}, {"baseline": 12}, {"step": 2, "baseline": 2}]
 )
 def test_invalid_integer_lattice(bad):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationError):
         Parameter(name="p", bounds=[1, 10], **bad)
 
 
 def test_bounded_expressions():
     for expr in ("2**100000000", "x*100000000", "3 < 2 < bad()"):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=r"exponent|arithmetic|unsafe"):
             safe_expression(expr, {"x": "str"})
 
 
@@ -152,7 +156,8 @@ def test_priority_is_child_only():
         ret, out, _, _ = _run_single_command(
             [sys.executable, "-c", "import os;print(os.nice(0))"], ".", os.environ.copy(), 5
         )
-        assert ret == 0 and int(out) == min(before + 10, 19)
+        assert ret == 0
+        assert int(out) == min(before + 10, 19)
     assert os.nice(0) == before
 
 
@@ -180,8 +185,10 @@ def test_report_and_real_values(tmp_path, simple_profile):
     assert run("verify.py").returncode != 0
     assert run("verify.py", "--mode", "real").returncode == 0
     report = (dest / "VERIFICATION_REPORT.md").read_text()
-    assert "omitted for nonpositive" in report and "unspecified" in report
-    assert "STATISTICALLY_SIGNIFICANT" not in report and "NO_OBSERVED_GAIN" in report
+    assert "omitted for nonpositive" in report
+    assert "unspecified" in report
+    assert "STATISTICALLY_SIGNIFICANT" not in report
+    assert "NO_OBSERVED_GAIN" in report
     log = dest / "trials.jsonl"
     rows = [json.loads(line) for line in log.read_text().splitlines()]
     rows[0].update(status="BUILD_FAIL", objective=None)
@@ -216,7 +223,8 @@ def test_gp_and_fallback(tmp_path, simple_profile):
         assert "GPSampler" in (dest / "PLAN.md").read_text()
         subprocess.run([sys.executable, "run_study.py", *flag], cwd=dest, check=True, timeout=60)
         rows = [json.loads(line) for line in (dest / "trials.jsonl").read_text().splitlines()]
-        assert len(rows) == 5 and rows[-1]["sampler"] == expected
+        assert len(rows) == 5
+        assert rows[-1]["sampler"] == expected
 
 
 def test_infeasible_baseline_never_runs(tmp_path, cliff_profile):
@@ -235,8 +243,10 @@ def test_infeasible_baseline_never_runs(tmp_path, cliff_profile):
         text=True,
         check=False,
     )
-    assert result.returncode != 0 and "Baseline violates" in result.stderr
-    assert not (dest / "launched").exists() and not (dest / "study.db").exists()
+    assert result.returncode != 0
+    assert "Baseline violates" in result.stderr
+    assert not (dest / "launched").exists()
+    assert not (dest / "study.db").exists()
 
 
 def test_missing_gp_dependency_falls_back(tmp_path, simple_profile, monkeypatch):

@@ -7,6 +7,9 @@ from typing import Any
 
 import yaml
 
+from bayesmith.backends.base import load_matrix
+from bayesmith.schemas.catalog import Catalog
+from bayesmith.schemas.plan import PlanComponent
 from bayesmith.schemas.profile import ProblemProfile
 
 _CATALOG_ROOT = Path(__file__).resolve().parents[1] / "catalog"
@@ -24,19 +27,7 @@ def _load_catalog() -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any
     return methods, rules, bibliography
 
 
-def _load_capabilities(backend: str) -> dict[str, Any]:
-    """Load backend capability YAML; return empty dict if file doesn't exist."""
-    path = _CATALOG_ROOT.parent / "backends" / "capabilities" / f"{backend}.yaml"
-    if path.is_file():
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("capabilities"), dict):
-            return dict(data["capabilities"])
-    return {}
-
-
-def _evaluate_predicate(
-    when: str, profile: ProblemProfile, backend: str, caps: dict[str, Any]
-) -> bool:
+def predicates_for(profile: ProblemProfile, backend: str, caps: dict[str, Any]) -> dict[str, bool]:
     """Evaluate a rule predicate string against the profile and backend context."""
     has_stepped = any(p.type == "stepped_integer" for p in profile.parameters)
     has_constraints = bool(profile.pre_eval_constraints)
@@ -67,7 +58,19 @@ def _evaluate_predicate(
         )
         > numeric_dims,
     }
-    return predicates.get(when, False)
+    return predicates
+
+
+def lint_catalog() -> Catalog:
+    methods, rules, refs = _load_catalog()
+    catalog = Catalog.model_validate({"methods": methods, "rules": rules, "references": refs})
+    for backend in ("optuna", "botorch", "smac3"):
+        load_matrix(backend)
+    predicates = predicates_for(ProblemProfile(problem="lint"), "optuna", {})
+    for rule in catalog.rules:
+        if rule.when not in predicates:
+            raise ValueError(f"{rule.rule_id}: unknown predicate {rule.when}")
+    return catalog
 
 
 def plan(profile: ProblemProfile, backend: str) -> list[dict[str, Any]]:
@@ -78,20 +81,25 @@ def plan(profile: ProblemProfile, backend: str) -> list[dict[str, Any]]:
     rules.yaml).
     """
     methods, rules, _bibliography = _load_catalog()
-    caps = _load_capabilities(backend)
+    predicates = predicates_for(profile, backend, load_matrix(backend))
 
     fired: list[dict[str, Any]] = []
     for rule in rules:
-        if _evaluate_predicate(rule["when"], profile, backend, caps):
+        if rule["when"] not in predicates:
+            raise ValueError(f"Unknown predicate {rule['when']}")
+        if predicates[rule["when"]]:
             method_id = rule["recommend_method_id"]
             method = methods.get(method_id, {})
             fired.append(
-                {
-                    "rule_id": rule["rule_id"],
-                    "method": method_id,
-                    "status": rule.get("status", method.get("status", "hypothesis")),
-                    "citation_keys": rule.get("citation_keys", method.get("citation_keys", [])),
-                    "rationale": rule.get("rationale", ""),
-                }
+                PlanComponent.model_validate(
+                    {
+                        "slot": method["category"],
+                        "rule_id": rule["rule_id"],
+                        "method": method_id,
+                        "status": rule.get("status", method.get("status", "hypothesis")),
+                        "citation_keys": rule.get("citation_keys", method.get("citation_keys", [])),
+                        "rationale": rule.get("rationale", ""),
+                    }
+                ).model_dump(exclude_unset=True)
             )
     return fired

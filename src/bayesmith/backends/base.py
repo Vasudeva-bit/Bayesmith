@@ -8,7 +8,16 @@ from typing import Any
 
 import yaml
 
+from bayesmith.schemas.backend_matrix import BackendMatrixEntry
 from bayesmith.schemas.profile import ProblemProfile
+
+
+def load_matrix(backend: str) -> dict[str, Any]:
+    path = Path(__file__).parent / "capabilities" / f"{backend}.yaml"
+    entry = BackendMatrixEntry.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+    if entry.backend != backend:
+        raise ValueError(f"Backend mismatch in {path.name}")
+    return entry.capabilities.model_dump()
 
 
 class BackendAdapter(ABC):
@@ -28,12 +37,7 @@ class BackendAdapter(ABC):
 
     def load_capabilities(self) -> dict[str, Any]:
         """Load the versioned capability matrix for this backend."""
-        caps_file = Path(__file__).parent / "capabilities" / f"{self.name}.yaml"
-        if caps_file.is_file():
-            data = yaml.safe_load(caps_file.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("capabilities"), dict):
-                return dict(data["capabilities"])
-        return {}
+        return load_matrix(self.name)
 
     @abstractmethod
     def verify_readiness(self) -> dict[str, Any]:

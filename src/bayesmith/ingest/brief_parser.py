@@ -8,7 +8,7 @@ from typing import Any
 
 import yaml
 
-from bayesmith.ingest.code_scanner import scan_code
+from bayesmith.ingest.code_scanner import resolve_symbolic_expression, scan_code
 from bayesmith.ingest.env import parse_env
 from bayesmith.ingest.notes import parse_notes
 from bayesmith.schemas.profile import HardwareContext, ProblemProfile
@@ -20,6 +20,8 @@ def parse_brief(
     notes: str | None = None,
     env_path: str | None = None,
     proposal: dict[str, Any] | None = None,
+    *,
+    scanned_constants: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[ProblemProfile, str]:
     text = Path(path).read_text(encoding="utf-8")
     blocks = re.findall(r"```(?:yaml|yml)\s*\n(.*?)```", text, flags=re.IGNORECASE | re.DOTALL)
@@ -28,6 +30,8 @@ def parse_brief(
         loaded = yaml.safe_load(block) or {}
         if not isinstance(loaded, dict):
             raise yaml.YAMLError("YAML profile must be a mapping")
+        if data.keys() & loaded.keys():
+            raise ValueError("Duplicate profile fields across YAML blocks")
         data.update(loaded)
     if not text.strip():
         raise ValueError("brief is empty")
@@ -69,6 +73,7 @@ def parse_brief(
 
     for key in (
         "parameters",
+        "pre_eval_constraints",
         "engineer_notes",
         "environment_scope",
         "assumptions_made",
@@ -128,21 +133,45 @@ def parse_brief(
             assumptions.append(
                 f"Derived per-domain L3 cache ({derived_domain} bytes) from aggregate ({l3_agg} bytes) divided by {num_domains} domains. Confirm with lscpu/CPUID."
             )
+        elif l3_agg and not l3_domain:
+            questions.append("What is the per-domain L3 capacity or number of L3 domains?")
         elif l3_domain and l3_agg:
             assumptions.append(
                 f"Using per-domain L3 ({l3_domain} bytes), not aggregate multi-domain L3 ({l3_agg} bytes), for cache footprint limits."
             )
 
     # Ingest code constants and resolve symbolic references
-    if code_paths:
-        symbols = scan_code(code_paths)
+    if code_paths or scanned_constants is not None:
+        symbols = (
+            scanned_constants if scanned_constants is not None else scan_code(code_paths or [])
+        )
         data.setdefault("environment_scope", []).append(
             f"Read-only code scan found {len(symbols)} constants."
         )
-        # Check if parameters have unresolved symbolic multiple_of or steps
+        # Only import referenced numeric constants. Explicit hardware facts take precedence.
+        reserved = {k.upper() for k in (*HardwareContext.model_fields, *hw_raw["extra"])}
+        reserved.update(
+            str(p.get("name", "")).upper()
+            for p in data.get("parameters", [])
+            if isinstance(p, dict)
+        )
+        for constraint in data.get("pre_eval_constraints", []) or []:
+            if isinstance(constraint, dict):
+                for token in re.findall(r"\b[A-Za-z_]\w*\b", str(constraint.get("expression", ""))):
+                    if token in symbols and token.upper() not in reserved:
+                        hw_raw["extra"][token] = symbols[token]["value"]
+                        reserved.add(token.upper())
+                        assumptions.append(f"Confirm {token} from {symbols[token]['source_ref']}.")
         for p in data.get("parameters", []):
             if isinstance(p, dict):
-                # If step or multiple_of is missing or needs source_ref, look up matching symbol
+                for field in ("step", "multiple_of"):
+                    reference = p.get(field)
+                    if isinstance(reference, str) and reference in symbols:
+                        value, source = resolve_symbolic_expression(
+                            reference, {reference: symbols[reference]}
+                        )
+                        p[field] = value
+                        assumptions.append(f"Confirm {p.get('name')} {field} from {source}.")
                 p_name = str(p.get("name", ""))
                 matching_keys = [
                     f"GEMM_DEFAULT_{p_name.upper()}",

@@ -18,6 +18,7 @@ from bayesmith import __version__
 from bayesmith.backends.introspection import choose_backend, verify_component
 from bayesmith.backends.optuna_backend import OptunaBackend
 from bayesmith.planner.rule_engine import plan
+from bayesmith.schemas.plan import DroppedSuggestion
 from bayesmith.schemas.profile import ProblemProfile, build_constraint_namespace, constraints_pass
 
 
@@ -68,9 +69,9 @@ def generate(
         raise ValueError("output directory must be empty to protect existing studies")
     if any(Path(x).is_dir() and dest.is_relative_to(Path(x).resolve()) for x in inputs or []):
         raise ValueError("choose an output directory outside the scanned code")
-    study = OptunaBackend().build_study_config(profile)
     checks: dict[str, Any] = {}
     selected, introspection = choose_backend(backend)
+    study = OptunaBackend().build_study_config(profile)
     fired = plan(profile, selected)
     methods_catalog = yaml.safe_load(
         (Path(__file__).parents[1] / "catalog" / "methods.yaml").read_text(encoding="utf-8")
@@ -99,21 +100,22 @@ def generate(
                     if method_id != "optuna_gp":
                         raise ValueError(f"Cannot verify {method_id}: {res.get('error')}")
                     dropped_suggestions.append(
-                        {
-                            "slot": "sampler",
-                            "proposed_method": method_id,
-                            "reason": res.get("error"),
-                            "fallback_method": "tpe",
-                        }
+                        DroppedSuggestion(
+                            slot="sampler",
+                            proposed_method=method_id,
+                            reason=res.get("error") or "GP verification failed",
+                            fallback_method="tpe",
+                        ).model_dump()
                     )
-                    fallback = profile.model_copy(update={"landscape": "mixed_combinatorial"})
-                    study = OptunaBackend().build_study_config(fallback)
-                    fired = plan(fallback, selected)
-                    checks["tpe"] = verify_component(
-                        "optuna.samplers", "TPESampler", study["sampler_kwargs"]
-                    )
-                    if not checks["tpe"]["verified"]:
-                        raise ValueError("Cannot verify fallback TPE sampler")
+        if dropped_suggestions:
+            fallback = profile.model_copy(update={"landscape": "mixed_combinatorial"})
+            study = OptunaBackend().build_study_config(fallback)
+            fired = plan(fallback, selected)
+            checks["tpe"] = verify_component(
+                "optuna.samplers", "TPESampler", study["sampler_kwargs"]
+            )
+            if not checks["tpe"]["verified"]:
+                raise ValueError("Cannot verify fallback TPE sampler")
 
     defaults = {p.name: p.initial() for p in profile.parameters}
     caveat = ""
@@ -242,7 +244,7 @@ def generate(
 
 ## Recommendation
 
-Backend: **{selected}** (generator version {__version__}; installed version {introspection.get(selected, {}).get("version", "not installed")}). Selected sampler **{config["sampler"]}**. The startup target includes the baseline and uses the smallest of 10, dimensions + 2 and one third of the trial budget rounded down (minimum one). This heuristic sets {config["n_startup_trials"]} startup observations. It does not establish a minimum budget or an optimal method. TPE uses density estimates without a separate GP kernel. The optional GP uses the framework's built-in kernel and acquisition.
+Backend: **{selected}** (generator version {__version__}; installed version {introspection.get(selected, {}).get("version", "not installed")}). Selected sampler **{config["sampler"]}**. The startup target includes the baseline and uses a third of the budget rounded down, with a minimum of three and caps at the budget, dimensions + 2 and ten. This heuristic sets {config["n_startup_trials"]} startup observations. {"The budget allows startup only." if config["n_startup_trials"] == config["budget_trials"] else ""} It does not establish a minimum budget or an optimal method. TPE uses density estimates without a separate GP kernel. The optional GP uses the framework's built-in kernel and acquisition.
 {caveat}
 The harness does not execute the target in the optimizer process.
 {warning}
@@ -357,6 +359,10 @@ Inspect `trials.jsonl`, Optuna storage in `study.db`, `results.json` and `VERIFI
 You can override the total proposal count with `--budget 40`. For more trials raise the top-level `budget_trials` within the cap, then run
 `python run_study.py --mode real --resume` (use `synthetic` for a synthetic study).
 Rerun verification. Resume preserves observations but can change the suggestion sequence.
+After Ctrl+C or SIGTERM, inspect any benchmark side effects before using `--resume`.
+The runner can retry a single unfinished evaluation with fully recorded parameters.
+It stops if completed database trials and log entries disagree. Keep both files together.
+The build, warmups and repeats share one per-trial deadline on Linux or WSL.
 Confirm any real candidate independently on held-out workloads.
 """,
         encoding="utf-8",

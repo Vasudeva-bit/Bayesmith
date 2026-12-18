@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -99,6 +100,8 @@ def characterize(
             raw = result.json()["choices"][0]["message"]["content"]
             if not isinstance(raw, str) or (key and key in raw):
                 raise ValueError
+        except httpx.HTTPStatusError as exc:
+            raise ValueError(f"Model request failed (HTTP {exc.response.status_code})") from None
         except (httpx.HTTPError, ValueError, IndexError, TypeError, KeyError):
             raise ValueError("model request failed or returned an invalid response") from None
         metadata = {
@@ -109,7 +112,8 @@ def characterize(
         }
     metadata["response_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
     try:
-        proposal = Proposal.model_validate_json(raw)
+        fenced = re.fullmatch(r"\s*```(?:json)?\s*\n(.*?)\n\s*```\s*", raw, flags=re.I | re.S)
+        proposal = Proposal.model_validate_json(fenced[1] if fenced else raw)
     except ValueError:
         raise ValueError(
             "invalid model JSON. Use 'bayesmith prompt' for the expected schema"

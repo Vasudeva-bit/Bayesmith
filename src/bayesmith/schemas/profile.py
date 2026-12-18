@@ -40,7 +40,12 @@ class Parameter(StrictModel):
             raise ValueError(f"{self.type} parameter requires choices")
         if self.type in ("categorical", "ordinal", "boolean") and self.bounds:
             raise ValueError("bounds are only valid for numeric parameters")
-        if self.name in ("artifact", "jobs", "python", "params_json"):
+        if self.name.lower() == "l3_aggregate_bytes" or self.name in (
+            "artifact",
+            "jobs",
+            "python",
+            "params_json",
+        ):
             raise ValueError("reserved command placeholder name")
         if self.condition:
             raise ValueError("conditional parameters are unsupported in v1")
@@ -192,6 +197,8 @@ def build_constraint_namespace(
             values[key] = value
             if isinstance(key, str):
                 values[key.upper()] = value
+    # Aggregate cache across domains is descriptive, never a per-domain budget.
+    values = {k: v for k, v in values.items() if k.lower() != "l3_aggregate_bytes"}
     values.update(params)
     return values
 
