@@ -5,7 +5,46 @@ You specify what can change, what counts as correct, and what to measure.
 Bayesmith generates a plan with citations, an editable configuration, a resumable
 Optuna study, an evaluator and a report script. You review and run them.
 
-**Start offline.** Python 3.10+ on Linux or WSL is the target. From this checkout,
+## Install from GitHub and run a real study
+
+Start in an empty directory on Linux or WSL with Python 3.12 and Bash.
+The [v1.0.0 release](https://github.com/Vasudeva-bit/Bayesmith/releases/tag/v1.0.0)
+includes a wheel with the CLI, examples and harness templates. These commands
+need no checkout, API key or Python code of your own.
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install 'bayesmith[optuna] @ https://github.com/Vasudeva-bit/Bayesmith/releases/download/v1.0.0/bayesmith-1.0.0-py3-none-any.whl' 'sktime==0.40.1'
+bayesmith --version
+bayesmith demo sktime
+```
+
+The demo tunes the seasonal period and trailing window of an sktime
+forecaster. It runs 12 proposals, then compares the selected settings with
+the baseline on a held-out year. Read `outputs/sktime-airline/holdout.json`
+and `outputs/sktime-airline/VERIFICATION_REPORT.md`. Lower mean absolute
+error is better. Repeat with `bayesmith demo sktime --out outputs/second-run`.
+
+For a different workload, omit `'sktime==0.40.1'` during installation.
+Use `bayesmith example list` and `bayesmith example copy sktime_airline --out .`
+to inspect the bundled examples. [Adapting to another project](#adapt-this-to-another-project)
+explains what your own benchmark must provide.
+
+### Run with Docker
+
+The Linux amd64 image includes the forecasting dependencies. Run this from
+an empty directory to retain the reports on the host. After pulling the image,
+the demo works offline.
+
+```sh
+docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+  ghcr.io/vasudeva-bit/bayesmith:1.0.0 demo sktime
+```
+
+## Develop from a checkout
+
+Python 3.10+ on Linux or WSL is the target. From this checkout,
 use a fresh virtual environment.
 
 ```sh
@@ -51,8 +90,9 @@ with the mean strategy on the [bundled airline series](https://www.sktime.net/do
 The engineer identifies two knobs, the seasonal period and the trailing window.
 Bayesmith handles the search, constraints, trial records and selection.
 
-From the repository root, use a separate Python 3.12 environment so the example’s
-dependencies stay out of your host project.
+If you installed the release above, `bayesmith demo sktime` already runs
+this example. To run from the repository root instead, use a separate
+Python 3.12 environment.
 
 ```sh
 python3.12 -m venv outputs/forecast-env

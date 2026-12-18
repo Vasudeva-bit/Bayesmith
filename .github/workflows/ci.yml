@@ -1,5 +1,13 @@
 name: CI
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Leave empty for checks only. Enter the exact tag to retry a release from main."
+        required: false
+        type: string
 permissions:
   contents: read
 
@@ -40,10 +48,15 @@ jobs:
       - run: python -m pytest -ra --cov=bayesmith --cov-fail-under=80
 
   package:
+    outputs:
+      release_tag: ${{ steps.release.outputs.tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -58,3 +71,88 @@ jobs:
           python -m pip install dist/*.whl
           cd "$RUNNER_TEMP"
           python "$GITHUB_WORKSPACE/tests/check_core_install.py"
+      - name: Detect new release notes on main
+        id: release
+        if: github.repository == 'Vasudeva-bit/Bayesmith' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          BEFORE: ${{ github.event.before }}
+          REQUESTED: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="v$("$RUNNER_TEMP/core/bin/bayesmith" --version)"
+          notes=".github/releases/$tag.md"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]] || exit 0
+            added=$(git diff --name-only --diff-filter=A "$BEFORE" "$GITHUB_SHA" -- "$notes")
+            [[ "$added" == "$notes" ]] || exit 0
+          else
+            [[ -n "$REQUESTED" ]] || exit 0
+            [[ "$REQUESTED" == "$tag" ]] || { echo "Expected $tag"; exit 1; }
+          fi
+          test -s "$notes"
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.tag != ''
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release and GHCR image
+    needs: [quality, test, package]
+    if: needs.package.outputs.release_tag != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency: bayesmith-release
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ needs.package.outputs.release_tag }}
+      IMAGE: ghcr.io/vasudeva-bit/bayesmith
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+      - name: Check tag and install the exact release wheel
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          existing=$(git ls-remote --tags origin "refs/tags/$TAG")
+          test -z "$existing" || { echo "Tag $TAG already exists"; exit 1; }
+          wheel=$(realpath dist/bayesmith-*.whl)
+          python -m pip install "${wheel}[optuna]"
+          test "v$(bayesmith --version)" = "$TAG"
+          cd "$RUNNER_TEMP"
+          python "$GITHUB_WORKSPACE/tests/e2e_verification.py"
+      - name: Build and run the packaged sktime demo without network access
+        run: |
+          set -euo pipefail
+          docker build -f Dockerfile -t "$IMAGE:${TAG#v}" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=${TAG#v}" dist
+          test "v$(docker run --rm "$IMAGE:${TAG#v}" --version)" = "$TAG"
+          mkdir "$RUNNER_TEMP/demo"
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$RUNNER_TEMP/demo:/work" "$IMAGE:${TAG#v}" demo sktime
+          python tests/check_sktime.py "$RUNNER_TEMP/demo/outputs/sktime-airline" >> "$GITHUB_STEP_SUMMARY"
+      - name: Push the versioned image and publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker push "$IMAGE:${TAG#v}"
+          gh release create "$TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
+            --target "$GITHUB_SHA" --title "Bayesmith ${TAG#v}" \
+            --notes-file ".github/releases/$TAG.md"

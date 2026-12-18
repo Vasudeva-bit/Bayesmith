@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from importlib.util import find_spec
 from pathlib import Path
 
 import typer
@@ -248,6 +250,34 @@ def rules_lint(as_json: bool = typer.Option(False, "--json")) -> None:
                 **counts
             )
         )
+
+
+@app.command("demo")
+def demo(
+    name: str = typer.Argument(..., help="Bundled real workload: sktime"),
+    out: Path = typer.Option(Path("outputs/sktime-airline"), "--out"),
+) -> None:
+    """Run the bundled sktime forecast, including 12 proposals and a held-out year."""
+    if name != "sktime":
+        raise typer.BadParameter("The available demo is sktime.")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise typer.BadParameter("Choose an empty output directory with --out.")
+    if find_spec("sktime") is None or find_spec("optuna") is None:
+        raise typer.BadParameter(
+            "Install the demo dependencies with python -m pip install 'optuna==5.0.0' 'sktime==0.40.1'."
+        )
+    shell = shutil.which("bash")
+    if not shell:
+        raise typer.BadParameter("The sktime demo requires Bash on Linux or WSL.")
+    script = _examples_root() / "sktime_airline" / "run.sh"
+    result = subprocess.run(
+        [shell, str(script), str(out.resolve())],
+        env={**os.environ, "BAYESMITH_PYTHON": sys.executable},
+        check=False,
+    )
+    if result.returncode:
+        raise typer.Exit(1)
+    typer.echo(f"Study and held-out scores saved in {out.resolve()}")
 
 
 @example_app.command("list")

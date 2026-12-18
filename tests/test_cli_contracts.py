@@ -200,3 +200,32 @@ def test_smoke_check_ignores_stale_reports(tmp_path):
     result = runner.invoke(app, ["check-harness", str(tmp_path)])
     assert result.exit_code == 2
     assert "results.json" in result.output
+
+
+def test_demo_only_runs_the_bundled_workload(tmp_path, monkeypatch):
+    import sys
+
+    from bayesmith import cli
+
+    calls = []
+
+    def record(args, *, env, check):
+        calls.append((args, env["BAYESMITH_PYTHON"]))
+        return cli.subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(cli.subprocess, "run", record)
+    monkeypatch.setattr(cli, "find_spec", lambda _: None)
+    dest = tmp_path / "my study"
+    args = ["demo", "sktime", "--out", str(dest)]
+    assert runner.invoke(app, args).exit_code == 2
+    monkeypatch.setattr(cli, "find_spec", lambda _: True)
+    assert runner.invoke(app, ["demo", "../arbitrary"]).exit_code == 2
+    assert not calls
+    invoke(*args)
+    ((cmd, interpreter),) = calls
+    assert cmd[1:] == [str(cli._examples_root() / "sktime_airline/run.sh"), str(dest)]
+    assert interpreter == sys.executable
+    dest.mkdir()
+    (dest / "study.db").touch()
+    assert runner.invoke(app, args).exit_code == 2
+    assert len(calls) == 1

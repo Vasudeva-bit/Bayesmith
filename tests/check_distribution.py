@@ -36,6 +36,8 @@ assert {"LICENSE", "README.md", "pyproject.toml", "tests/test_generator.py"} <= 
 for file in (
     "examples/openblas_gemm_pqr/blocked.c",
     "examples/sktime_airline/benchmark.py",
+    "examples/sktime_airline/run.sh",
+    "examples/sktime_airline/brief.md",
     "examples/prose/response.json",
 ):
     assert file in source_files, file

@@ -12,7 +12,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install '.[optuna]' -r examples/sktime_airline/requirements.txt
-      - run: bash examples/sktime_airline/run.sh
+      - run: bayesmith demo sktime
       - name: Verify real evaluations and report held-out error
         run: python tests/check_sktime.py outputs/sktime-airline >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

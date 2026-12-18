@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
 
+- Run the real forecasting example with `bayesmith demo sktime` from a wheel
+  or the GitHub Container Registry image.
 - Added pull request checks for Python 3.10–3.14, coverage, formatting, typing,
   package contents and the installed CLI without optional dependencies.
 - Added JSON output for brief validation and catalog lint. Brief validation now
@@ -14,8 +16,6 @@
   Build, warmup and measurements share one deadline. Runtime failures and
   crashes have distinct statuses. Regenerate into a fresh directory to use
   these changes. Existing studies should keep their original scripts.
-
-## 1.0.0
 
 - Generate an engineer-reviewed, standalone Optuna study from a tuning brief.
 - Use offline planning, a reviewed JSON proposal or a confirmed model request.

@@ -49,3 +49,26 @@ Merge enforcement depends on the repository's required checks.
 
 Use the issue templates for bugs, benchmark proposals and catalog suggestions.
 The [README](README.md) includes commands for both real examples.
+
+## Publish a release
+
+Update `__version__` in `src/bayesmith/__init__.py`, the changelog and the
+installation examples. Add a **new** file named `.github/releases/vX.Y.Z.md`
+that matches the package version. Its first push to this repository's `main`
+branch requests publication. Editing existing notes or opening a pull request
+does not publish anything. Keep this file out of ordinary development pushes.
+
+CI tests the package, checks the wheel with GCC, and runs the sktime demo
+offline inside the Linux amd64 image. It pushes the versioned image to GHCR
+and attaches the wheel, source distribution and `SHA256SUMS` to a GitHub Release
+at the tested commit. It uses GitHub's workflow token. The release job needs
+write access to repository contents and packages.
+
+For the first GHCR publication, check the package's visibility in GitHub
+Package settings. Make it public if anonymous downloads are intended.
+Confirm the wheel installation and image pull from a clean environment.
+
+If publication failed before creating a tag, fix the cause and run **CI**
+manually on `main` with the matching `release_tag`. Check for a partial image or
+draft release first. The job refuses to reuse an existing Git tag. If a
+published release needs changes, use a new version.

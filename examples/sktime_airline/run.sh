@@ -4,9 +4,10 @@ set -euo pipefail
 example=$(cd "$(dirname "$0")" && pwd)
 out=${1:-outputs/sktime-airline}
 
-bayesmith generate --brief "$example/brief.md" --benchmark "$example/benchmark.py" --out "$out"
+py=${BAYESMITH_PYTHON:-python}
+"$py" -m bayesmith.cli generate --brief "$example/brief.md" --benchmark "$example/benchmark.py" --out "$out"
 cd "$out"
-python run_study.py --mode real
-python verify.py --mode real
-python benchmark.py --holdout | tee holdout.json
+"$py" run_study.py --mode real
+"$py" verify.py --mode real
+"$py" benchmark.py --holdout | tee holdout.json
 cat VERIFICATION_REPORT.md
