@@ -13,7 +13,7 @@ includes a wheel with the CLI, examples and harness templates. These commands
 need no checkout, API key or Python code of your own.
 
 ```sh
-python3.12 -m venv .venv
+python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install 'bayesmith[optuna] @ https://github.com/Vasudeva-bit/Bayesmith/releases/download/v1.0.0/bayesmith-1.0.0-py3-none-any.whl' 'sktime==0.40.1'
 bayesmith --version
