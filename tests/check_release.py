@@ -42,3 +42,28 @@ with TemporaryDirectory() as directory:
     assert report["outcome"] == "OBSERVED_PARETO_FRONT"
     assert report["pareto_front"]
     assert report["best"] is None
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    run("bayesmith", "example", "copy", "authored", cwd=root)
+    run(
+        "bayesmith",
+        "generate",
+        "--target",
+        "model",
+        "--local-only",
+        "--brief",
+        "authored/brief.md",
+        "--llm-json",
+        "authored/response.json",
+        "--out",
+        "study",
+        cwd=root,
+    )
+    run("bayesmith", "build", "study", "--reviewed", cwd=root)
+    run("bayesmith", "run", "study", cwd=root)
+    run("bayesmith", "verify", "study", "--pairs", "2", cwd=root)
+    run("bayesmith", "report", "study", "--json", cwd=root)
+    result = json.loads((root / "study/results.json").read_text())
+    assert len(result["confirmation"]["pairs"]) == 2
+    assert result["objective"] == "bytes"

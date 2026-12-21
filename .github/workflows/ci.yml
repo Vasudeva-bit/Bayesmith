@@ -47,6 +47,54 @@ jobs:
           python -c "import torch, scipy, botorch, sklearn"
       - run: python -m pytest -ra --cov=bayesmith --cov-fail-under=80
 
+  openblas:
+    name: OpenBLAS GEMM from a plain English prompt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install '.[optuna]'
+      - name: Verify and extract OpenBLAS 0.3.30
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://codeload.github.com/OpenMathLib/OpenBLAS/tar.gz/refs/tags/v0.3.30 -o source.tar.gz
+          echo '27342cff518646afb4c2b976d809102e368957974c250a25ccc965e53063c95d  source.tar.gz' | sha256sum -c -
+          tar -xzf source.tar.gz
+      - name: Build a private copy, run the study and repeat the comparison
+        working-directory: ${{ runner.temp }}
+        run: |
+          bayesmith generate --project OpenBLAS-0.3.30 --cores HASWELL \
+            --prompt 'Tune OpenBLAS SGEMM P/Q/R for 512x512x512 in 6 trials' --out study
+          bayesmith build study
+          bayesmith run study
+          bayesmith verify study --pairs 2
+          bayesmith report study >> "$GITHUB_STEP_SUMMARY"
+          test ! -e OpenBLAS-0.3.30/config.h
+          python - <<'PY'
+          import json, pathlib
+          root = pathlib.Path("study")
+          result = json.loads((root / "results.json").read_text())
+          assert result["status_counts"].get("OK", 0) >= 2
+          assert len(result["confirmation"]["pairs"]) == 2
+          assert set(result["baseline"]["params"]) == {"P","Q","R"}
+          assert all(json.loads(row)["status"] in {"OK", "DUPLICATE"}
+                     for row in (root / "trials.jsonl").read_text().splitlines())
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: openblas-results
+          path: |
+            ${{ runner.temp }}/study/build.log
+            ${{ runner.temp }}/study/build_receipt.json
+            ${{ runner.temp }}/study/results.json
+            ${{ runner.temp }}/study/VERIFICATION_REPORT.md
+
   package:
     outputs:
       release_tag: ${{ steps.release.outputs.tag }}
@@ -101,7 +149,7 @@ jobs:
 
   release:
     name: Publish GitHub Release and GHCR image
-    needs: [quality, test, package]
+    needs: [quality, test, package, openblas]
     if: needs.package.outputs.release_tag != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20

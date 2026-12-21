@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from importlib.util import find_spec
 from pathlib import Path
+from typing import Any
 
 import typer
 import yaml
@@ -19,8 +21,10 @@ from rich.pretty import Pretty
 from bayesmith import __version__
 from bayesmith.backends.introspection import inspect_backend
 from bayesmith.codegen.generator import generate
+from bayesmith.codegen.integration import prepare
 from bayesmith.ingest.brief_parser import parse_brief
 from bayesmith.ingest.code_scanner import scan_code
+from bayesmith.ingest.project import context, environment
 from bayesmith.planner.language import characterize, prompt
 from bayesmith.planner.rule_engine import lint_catalog, plan
 from bayesmith.planner.strategy import resolve_strategy
@@ -51,6 +55,34 @@ def generate_command(
         dir_okay=False,
         readable=True,
         help="Copy a trusted Python benchmark taking a JSON parameter object as its first argument.",
+    ),
+    target: str | None = typer.Option(
+        None, "--target", help="openblas, cublaslt or model. Generate a real integration."
+    ),
+    project: Path | None = typer.Option(
+        None,
+        "--project",
+        exists=True,
+        file_okay=False,
+        help="Source checkout to copy during build.",
+    ),
+    share_context: bool = typer.Option(
+        False,
+        "--share-context",
+        help="Include project excerpts and hardware facts in the reviewed API payload.",
+    ),
+    cuda_root: Path | None = typer.Option(
+        None, "--cuda-root", file_okay=False, help="CUDA toolkit prefix."
+    ),
+    shape: list[str] = typer.Option(
+        [], "--shape", help="GEMM MxNxK. Repeat for multiple OpenBLAS shapes."
+    ),
+    precision: str | None = typer.Option(
+        None, "--precision", help="fp32 or fp64 for OpenBLAS, bf16 for cuBLASLt."
+    ),
+    workspace_mib: int = typer.Option(64, "--workspace-mib", min=0, max=4096),
+    cores: str = typer.Option(
+        "HASWELL ZEN COOPERLAKE", "--cores", help="OpenBLAS DYNAMIC_LIST for x86-64."
     ),
     code: list[Path] = typer.Option([], "--code", exists=True),
     notes: Path | None = typer.Option(None, "--notes", exists=True, readable=True),
@@ -98,9 +130,43 @@ def generate_command(
         raise typer.BadParameter("Use either --llm-json or live API options.")
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise typer.BadParameter("Choose an empty output directory.")
+    if text and target is None and not benchmark:
+        if project and re.search(r"\bopenblas\b", text, re.I) and re.search(r"gemm", text, re.I):
+            target = "openblas"
+        elif cuda_root and re.search(r"\bcublas(?:lt)?\b", text, re.I):
+            target = "cublaslt"
+    if target not in (None, "openblas", "cublaslt", "model"):
+        raise typer.BadParameter("Choose --target openblas, cublaslt or model")
+    if target and benchmark:
+        raise typer.BadParameter("Use --target or --benchmark separately")
+    if project and target not in ("openblas", "model"):
+        raise typer.BadParameter("--project requires --target openblas or model")
+    if target == "model" and planner != "llm":
+        raise typer.BadParameter("--target model requires --provider or --llm-json")
+    if (shape or precision) and target not in ("openblas", "cublaslt"):
+        raise typer.BadParameter("--shape and --precision require a native GEMM target")
+    if share_context and (planner != "llm" or llm_json or local_only):
+        raise typer.BadParameter("--share-context requires a live model request")
+    if project and out.resolve().is_relative_to(project.resolve()):
+        raise typer.BadParameter("Choose an output directory outside the target checkout")
     proposal = metadata = None
     source = brief or Path("prompt.md")
     try:
+        scope = text if text is not None else source.read_text()
+        if target in ("openblas", "cublaslt"):
+            if not shape:
+                shape = re.findall(r"(?<!\d)\d+[xX]\d+[xX]\d+(?!\d)", scope)
+            match = re.search(r"\b(\d+)\s+(?:trials|proposals)\b", scope, re.I)
+            if match and max_trials is None:
+                max_trials = int(match.group(1))
+                if not 1 <= max_trials <= 10000:
+                    raise ValueError("Budget must be between 1 and 10000")
+        payload_context: dict[str, Any] | None = None
+        if share_context:
+            payload_context = {
+                "environment": environment(cuda_root),
+                "files": context(project, scope) if project else [],
+            }
         if planner == "llm":
             proposal, metadata = characterize(
                 text if text is not None else source,
@@ -112,7 +178,12 @@ def generate_command(
                 provider=provider or "openai-compatible",
                 research=research,
                 backend=backend,
+                target=target,
+                context=payload_context,
             )
+            if payload_context:
+                metadata["context_files"] = [f["path"] for f in payload_context["files"]]
+        authored = proposal.pop("benchmark", None) if proposal else None
         profile, _ = parse_brief(
             source,
             [str(p) for p in code],
@@ -120,6 +191,28 @@ def generate_command(
             str(env) if env else None,
             proposal,
             inline_text=text,
+        )
+        if (
+            authored
+            and proposal
+            and [p.name for p in profile.parameters] != [p["name"] for p in proposal["parameters"]]
+        ):
+            raise ValueError("Model benchmark parameter names or order disagree with the brief")
+        integration = (
+            prepare(
+                profile,
+                target,
+                project,
+                cuda_root,
+                shape,
+                precision,
+                workspace_mib,
+                cores,
+                authored,
+                scope,
+            )
+            if target
+            else None
         )
     except (ValueError, OSError, yaml.YAMLError) as exc:
         raise typer.BadParameter(str(exc)) from None
@@ -160,6 +253,7 @@ def generate_command(
             metadata,
             benchmark,
             inline_text=text,
+            integration=integration,
         )
     except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from None
@@ -172,17 +266,36 @@ def generate_command(
     typer.echo(
         f"Review PLAN.md before execution. Backend {config['backend']}, sampler {config['sampler']}, acquisition {design['acquisition']}, budget {config['budget_trials']}."
     )
+    if integration:
+        typer.echo(
+            f"Review {integration['source_file']}, build.py and config.yaml before bayesmith build."
+        )
+        if target == "model":
+            typer.echo(
+                "Model-authored source requires --reviewed. It will run with your permissions."
+            )
+        else:
+            typer.echo(
+                "The device probe determines the baseline and parameter values during build."
+            )
     if not profile.parameters:
         typer.echo("Draft only. Provide parameters in YAML or use --provider gemini.")
 
 
 @app.command("prompt")
 def export_prompt(
+    target: str | None = typer.Option(None, "--target"),
+    project: Path | None = typer.Option(None, "--project", exists=True, file_okay=False),
     brief: Path = typer.Option(..., "--brief", exists=True),
     notes: Path | None = typer.Option(None, "--notes", exists=True),
 ) -> None:
     """Print the offline model prompt and JSON schema for review."""
-    typer.echo(prompt(brief, notes))
+    details = (
+        {"files": context(project, brief.read_text()), "environment": environment()}
+        if project
+        else None
+    )
+    typer.echo(prompt(brief, notes, target=target, context=details))
 
 
 @app.command("validate-brief")
@@ -219,6 +332,115 @@ def validate_brief(
         typer.echo(json.dumps(info))
     else:
         console.print(Pretty(info))
+
+
+@app.command("inspect")
+def inspect_project(
+    project: Path | None = typer.Option(None, "--project", exists=True, file_okay=False),
+    scope: str = typer.Option("", "--prompt"),
+    cuda_root: Path | None = typer.Option(None, "--cuda-root"),
+    versions: bool = typer.Option(
+        False, "--versions", help="Run installed version tools and nvidia-smi outside the project."
+    ),
+) -> None:
+    """Show local compiler paths, hardware, libraries and ranked source excerpts."""
+    info = environment(cuda_root)
+    if project:
+        info["files"] = context(project, scope)
+    if versions:
+        info["versions"] = {}
+        for name, path in info["tools"].items():
+            if not path:
+                continue
+            args = (
+                ["--query-gpu=name,driver_version,memory.total", "--format=csv"]
+                if name == "nvidia-smi"
+                else ["--version"]
+            )
+            try:
+                run = subprocess.run(
+                    [path, *args],
+                    cwd="/",
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    env=_clean_env(),
+                )
+                info["versions"][name] = (run.stdout or run.stderr).strip()[:400]
+            except (OSError, subprocess.SubprocessError) as exc:
+                info["versions"][name] = str(exc)
+    typer.echo(json.dumps(info, indent=2))
+
+
+def _clean_env() -> dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"GEMINI_API_KEY", "GOOGLE_API_KEY", "BAYESMITH_API_KEY"}
+    }
+
+
+def _execute(directory: Path, script: str, *args: str) -> None:
+    if not (directory / script).is_file() or not (directory / "config.yaml").is_file():
+        raise typer.BadParameter(f"Expected a generated harness containing {script}")
+    result = subprocess.run(
+        [sys.executable, script, *args], cwd=directory, env=_clean_env(), check=False
+    )
+    if result.returncode:
+        raise typer.Exit(1)
+
+
+@app.command("build")
+def build_target(
+    directory: Path = typer.Argument(..., exists=True, file_okay=False),
+    reviewed: bool = typer.Option(
+        False, "--reviewed", help="I reviewed the model source and project build."
+    ),
+) -> None:
+    """Build a generated target and record its baseline. Runs trusted project build scripts."""
+    _execute(directory, "build.py", *(["--reviewed"] if reviewed else []))
+
+
+@app.command("run")
+def run_target(
+    directory: Path = typer.Argument(..., exists=True, file_okay=False),
+    budget: int | None = typer.Option(None, "--budget", min=1, max=10000),
+    resume: bool = typer.Option(False, "--resume"),
+    synthetic: bool = typer.Option(False, "--synthetic"),
+) -> None:
+    """Run a reviewed study. Defaults to real measurements."""
+    args = ["--mode", "synthetic" if synthetic else "real"]
+    if budget:
+        args.extend(["--budget", str(budget)])
+    if resume:
+        args.append("--resume")
+    _execute(directory, "run_study.py", *args)
+
+
+@app.command("verify")
+def verify_target(
+    pairs: int = typer.Option(
+        0, "--pairs", min=0, max=50, help="Run fresh alternating real pairs for generated targets."
+    ),
+    directory: Path = typer.Argument(..., exists=True, file_okay=False),
+    synthetic: bool = typer.Option(False, "--synthetic"),
+) -> None:
+    """Summarize logs, optionally remeasure a scalar baseline and challenger."""
+    extra = ["--pairs", str(pairs)] if pairs else []
+    _execute(directory, "verify.py", "--mode", "synthetic" if synthetic else "real", *extra)
+
+
+@app.command("report")
+def report_target(
+    directory: Path = typer.Argument(..., exists=True, file_okay=False),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Print the verified report or machine-readable results."""
+    path = directory / ("results.json" if as_json else "VERIFICATION_REPORT.md")
+    log = directory / "trials.jsonl"
+    if not path.is_file() or not log.is_file() or log.stat().st_mtime_ns > path.stat().st_mtime_ns:
+        raise typer.BadParameter("Report missing or stale. Run bayesmith verify first.")
+    typer.echo(path.read_text(), nl=False)
 
 
 @app.command("inspect-backends")

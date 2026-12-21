@@ -15,7 +15,19 @@ Gemini uses a fixed Google generateContent endpoint and `GEMINI_API_KEY`.
 Other chat endpoints use `BAYESMITH_API_KEY`. Google Search is an explicit
 per-request opt-in. Grounding metadata is unverified context and cannot
 modify the catalog. Search is unavailable for offline and chat imports.
-Model fields never define Python paths or executable commands.
+The default model schema excludes executable code. The explicit
+`--target model` schema accepts a single benchmark source file plus structured
+Make/CMake and linking preferences. Model code is untrusted. The build step
+requires `--reviewed`. The fixed compiler commands use argument lists.
+`--share-context` adds bounded project excerpts and environment facts only to
+an explicitly approved API request.
+
+Built-in OpenBLAS and cuBLASLt templates use local probes to resolve the
+actual search space and baseline. The generated config has empty parameters
+until the build succeeds. Build receipts record the probe, source copy digest
+and executable inputs. Real studies check the receipt before running.
+The native OpenBLAS hook stays inside the private build. Model-authored
+benchmarks and target build systems still require a trusted environment.
 
 ## Decisions
 
@@ -102,7 +114,7 @@ failed records. Two-objective reports preserve tied nondominated points,
 respect each metric's direction and leave `best` null. For scalar studies,
 the illustrative bootstrap resamples observed gains relative to a
 fixed baseline. Different sampled configurations cannot establish significance
-for the selected winner. Fresh paired measurements are planned.
+for the selected winner. For built scalar targets, `verify --pairs N` runs fresh comparisons in alternating order outside the study. Median gains and wins describe that workload only.
 
 See [backend policy](adr/0001-backend-selection-and-tier-policy.md),
 [introspection](adr/0002-schema-validation-and-component-introspection.md) and

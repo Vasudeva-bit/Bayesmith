@@ -17,6 +17,7 @@ import yaml
 from bayesmith import __version__
 from bayesmith.backends.introspection import choose_backend, verify_component
 from bayesmith.backends.optuna_backend import OptunaBackend, startup_count
+from bayesmith.codegen.integration import attach
 from bayesmith.planner.rule_engine import plan
 from bayesmith.planner.strategy import resolve_strategy
 from bayesmith.schemas.plan import DroppedSuggestion
@@ -59,6 +60,7 @@ def generate(
     benchmark: Path | None = None,
     *,
     inline_text: str | None = None,
+    integration: dict[str, Any] | None = None,
 ) -> Path:
     if benchmark:
         if benchmark.suffix != ".py" or not benchmark.is_file():
@@ -209,6 +211,7 @@ def generate(
     for param in config["profile"]["parameters"]:
         if not param["choices"]:
             del param["choices"]
+    integration_note = attach(dest, config, integration) if integration else ""
     (dest / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     template_dir = Path(__file__).parent / "templates"
     for name in ("evaluator.py", "run_study.py", "verify.py", "synthetic_objective.py"):
@@ -236,6 +239,8 @@ def generate(
         )
         or "| _none parsed_ | — | — | — | — | brief | user-stated |"
     )
+    if integration and integration["target"] != "model":
+        params = "| _Pending build probe_ | — | — | — | — | build_receipt.json | — |"
     assumptions = (
         "\n".join(f"- [ ] {x}" for x in profile.assumptions_made + profile.open_questions)
         or "- [ ] Confirm parameter ranges, baseline, and target validity oracle."
@@ -298,7 +303,7 @@ def generate(
         "\n".join(f"- `{c.expression}` — {c.rationale}" for c in profile.pre_eval_constraints)
         or "No analytical constraints supplied."
     )
-    benchmark_note = (
+    benchmark_note = integration_note or (
         "Review the copied benchmark.py before real runs. It receives one JSON parameter object per invocation. Defaults are one measurement and no warmup."
         if benchmark
         else "Configure a trusted evaluator command before real runs."
@@ -403,6 +408,16 @@ The trial budget counts all proposals. Repeated and infeasible points skip evalu
         "planner": planner,
         "seed": config["seed"],
     }
+    if integration:
+        provenance["integration"] = integration
+        provenance["profile"]["parameters"] = config["profile"]["parameters"]
+        provenance["generated_source_sha256"] = {
+            file: _hash(dest / file)
+            for file in config["evaluator"]["build_inputs"]
+            if (dest / file).is_file()
+        }
+        with (dest / "PLAN.md").open("a") as plan_file:
+            plan_file.write("\n## Integration settings\n\n" + yaml.safe_dump(integration))
     (dest / "provenance.json").write_text(
         json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -445,4 +460,22 @@ Confirm any real candidate independently on held-out workloads.
 """,
         encoding="utf-8",
     )
+    if integration:
+        approval = " --reviewed" if integration["target"] == "model" else ""
+        (dest / "README.md").write_text(f"""# {integration["target"]} experiment
+
+{integration_note}
+
+Inspect PLAN.md, config.yaml, build.py, {integration["source_file"]} and the target project.
+Builds and benchmarks execute with your permissions. Use a fresh output directory.
+
+    python -m pip install 'optuna==5.0.0' PyYAML{extras}
+    python build.py{approval}
+    cat build_receipt.json
+    python run_study.py --mode real
+    python verify.py --mode real
+    cat VERIFICATION_REPORT.md
+
+Use --resume with the runner to continue. Regenerate after code changes.
+""")
     return dest

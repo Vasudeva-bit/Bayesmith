@@ -11,7 +11,9 @@ confirmation remains the engineer’s responsibility.
 
 Engineers can provide plain English to Gemini with optional search, review a
 validated strategy and choose Optuna, BoTorch or scikit-learn. Studies with
-two objectives report their observed Pareto front.
+two objectives report their observed Pareto front. Engineer-initiated builds
+support OpenBLAS, experimental cuBLASLt and reviewed model-authored source.
+The CLI can remeasure a scalar challenger against the baseline in alternating order.
 
 ## 2.0 — proposed autonomous workflow
 

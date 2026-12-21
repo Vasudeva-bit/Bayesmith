@@ -254,6 +254,12 @@ def run_study(cfg: Record) -> None:
     if args.budget is not None:
         cfg["budget_trials"] = args.budget
     profile = cfg["profile"]
+    if cfg.get("integration") and args.mode == "real":
+        if TYPE_CHECKING:
+            from bayesmith.codegen.templates.build import check_build
+        else:
+            from build import check_build
+        check_build(cfg)
     if not profile["parameters"]:
         raise SystemExit("Draft only. Specify tuning parameters and regenerate.")
     for key, limit in {

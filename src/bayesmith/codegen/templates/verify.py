@@ -6,8 +6,9 @@ import argparse
 import json
 import math
 import random
+import statistics
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -108,11 +109,66 @@ def report_pareto(
     print(outcome)
 
 
+def paired(
+    cfg: dict[str, Any],
+    baseline: dict[str, Any],
+    challenger: dict[str, Any],
+    count: int,
+    maximize: bool,
+) -> dict[str, Any]:
+    """Remeasure outside the study, alternating which configuration goes first."""
+    import fcntl
+
+    if TYPE_CHECKING:
+        from bayesmith.codegen.templates.run_study import check_baseline, invoke, valid
+    else:
+        from run_study import check_baseline, invoke, valid
+    points = {"baseline": baseline["params"], "candidate": challenger["params"]}
+    if points["baseline"] != cfg["baseline"]:
+        raise SystemExit("Baseline changed since study")
+    profile = cfg["profile"]
+    for point in points.values():
+        check_baseline(profile["parameters"], point)
+        if not valid(point, profile.get("pre_eval_constraints", []), cfg["constraint_environment"]):
+            raise SystemExit("Candidate violates constraints")
+    pairs = []
+    gains = []
+    with Path("config.yaml").open("rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Study in progress.") from None
+        for i in range(count):
+            values = {}
+            for key in list(points) if i % 2 == 0 else list(reversed(points)):
+                row = invoke(
+                    points[key],
+                    0 if key == "baseline" else challenger["trial_id"],
+                    cfg["seed"] + i,
+                    False,
+                    min(cfg["per_trial_timeout_seconds"], 86400),
+                )
+                if row.get("status") != "OK":
+                    raise SystemExit(
+                        f"Fresh {key} failed: {row.get('error_message', row.get('status'))}"
+                    )
+                values[key] = row["objective"]
+            pairs.append(values)
+            gains.append((values["candidate"] - values["baseline"]) * (1 if maximize else -1))
+    return {
+        "candidate": points["candidate"],
+        "pairs": pairs,
+        "median_gain": statistics.median(gains),
+        "wins": sum(g > 0 for g in gains),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Verify study trials and generate statistical report."
     )
     parser.add_argument("--mode", choices=["synthetic", "real"], default="synthetic")
+    parser.add_argument("--pairs", type=int, default=0)
     args = parser.parse_args()
 
     trials_file = Path("trials.jsonl")
@@ -158,6 +214,21 @@ def main() -> None:
     cfg = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
     profile = cfg.get("profile", {})
     objectives = profile.get("objectives", [{}])
+    if args.pairs and (
+        not 1 <= args.pairs <= 50
+        or args.mode != "real"
+        or len(objectives) != 1
+        or not cfg.get("integration")
+    ):
+        raise SystemExit(
+            "--pairs requires a built single-objective real integration and 1-50 pairs"
+        )
+    if args.mode == "real" and cfg.get("integration"):
+        if TYPE_CHECKING:
+            from bayesmith.codegen.templates.build import check_build
+        else:
+            from build import check_build
+        check_build(cfg)
     if len(objectives) == 2:
         report_pareto(rows, objectives, status_counts, args.mode)
         return
@@ -246,13 +317,40 @@ Total Trials: {len(rows)} | Valid Trials: {len(valid)} | Breakdown: {status_brea
 Bootstrap resampling of observed trials is an illustrative structural check.
 Adaptive trials are different configurations. The interval does not measure uncertainty
 in the selected winner or establish statistical significance. No fresh evaluations or
-paired ABBA/BAAB rounds were performed. Paired verification is planned.
+paired rounds were performed during this report.
 {
         "Synthetic mode is a structural and wiring verification check. It verifies candidate generation, pre-eval constraint filtering, failure imputation, and out-of-process execution. It does not provide empirical runtime evidence."
         if args.mode == "synthetic"
         else "Repeat the real benchmark independently before adopting a configuration."
     }
 """
+    if args.pairs:
+        if baseline is None or len(valid) < 2:
+            raise SystemExit("Need a valid baseline and a valid challenger for fresh pairs.")
+        challenger = (max if maximize else min)(
+            (r for r in valid if r["trial_id"] != 0), key=lambda r: r["objective"]
+        )
+        confirmation = paired(cfg, baseline, challenger, args.pairs, maximize)
+        result["search_outcome"] = outcome
+        if confirmation["median_gain"] > 0 and confirmation["wins"] > args.pairs / 2:
+            outcome = "POSITIVE_MEDIAN_IN_FRESH_PAIRS"
+        else:
+            outcome = "NO_CONSISTENT_GAIN_IN_FRESH_PAIRS"
+        result["confirmation"] = confirmation
+        report = (
+            report.split("### Verification Discipline")[0].replace(
+                "**Outcome**", "**Search outcome**"
+            )
+            + f"""### Fresh alternating pairs
+
+**Fresh outcome** {outcome}
+
+Compared the baseline with trial {challenger["trial_id"]} at {confirmation["candidate"]}.
+The challenger won {confirmation["wins"]} of {args.pairs} pairs.
+Median improvement in objective units was {confirmation["median_gain"]:.6g}.
+These are fresh measurements on the same workload. Check held-out workloads before adoption.
+"""
+        )
     Path("VERIFICATION_REPORT.md").write_text(report, encoding="utf-8")
     result["outcome"] = outcome
     Path("results.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")

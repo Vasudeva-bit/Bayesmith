@@ -2,6 +2,12 @@
 
 ## 1.1.0
 
+- Generate a private OpenBLAS SGEMM or DGEMM build and tune P/Q/R against
+  the detected defaults. Try experimental cuBLASLt algorithm selection on a
+  compatible NVIDIA GPU.
+- Inspect local project context, opt in to sharing selected excerpts and
+  request a reviewable Python, C, C++ or CUDA benchmark with `--target model`.
+- Use `build`, `run`, `verify --pairs` and `report` to test a target from the CLI.
 - Generate from an inline prompt or a brief with reviewed Gemini requests,
   opt-in Google Search, offline JSON or an OpenAI-compatible endpoint.
 - Validate proposed strategies and cap the initial budget with `--max-trials`.

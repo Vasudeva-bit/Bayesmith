@@ -5,6 +5,7 @@ You specify what can change, what counts as correct, and what to measure.
 Bayesmith generates a plan with citations, an editable configuration, a resumable
 Optuna study, an evaluator and a report script. You review and run them.
 
+[Generate a library benchmark](#generate-a-benchmark-for-your-library) ·
 [Plan from plain English](#plan-from-plain-english-with-gemini) ·
 [Try two objectives offline](#try-two-objectives-offline) ·
 [Compare backends](#what-the-planner-chooses)
@@ -45,6 +46,158 @@ the demo works offline.
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
   ghcr.io/vasudeva-bit/bayesmith:1.1.0 demo sktime
 ```
+
+## Generate a benchmark for your library
+
+Use `bayesmith inspect` to see what the tool can read. The default inspection
+reads metadata and ranks up to ten excerpts by prompt terms, file type and
+source location. It skips symlinks, hidden paths, common build directories
+and files over 500 KB. This is a sample of a repository. Check that it covers
+your API and build settings. `--versions` also runs installed tool version
+commands and queries NVIDIA devices when available.
+
+### OpenBLAS on x86-64 Linux
+
+Start with the wheel installation above or `pip install -e '.[optuna]'`.
+Install GCC, GNU Make, binutils and Perl. Point `OPENBLAS` at a clean source
+checkout outside the experiment directory. No API key is required.
+
+```sh
+OPENBLAS=/path/to/OpenBLAS
+study=outputs/openblas-sgemm
+bayesmith inspect --project "$OPENBLAS" --prompt 'OpenBLAS SGEMM P Q R' --versions
+bayesmith generate --target openblas --project "$OPENBLAS" \
+  --prompt 'Tune OpenBLAS SGEMM P/Q/R for 512x512x512 and 1024x1024x1024 in 24 trials' \
+  --out "$study"
+cat "$study"/{PLAN.md,config.yaml,benchmark.c,hook.c,build.py}
+```
+
+After reviewing the checkout and generated files, build and inspect the detected
+baseline and search space. The native adapter fills these in during the build.
+
+```sh
+bayesmith build "$study"
+cat "$study"/{build_receipt.json,config.yaml}
+bayesmith run "$study"
+bayesmith verify "$study" --pairs 5
+bayesmith report "$study"
+```
+
+The build copies the source tree, adds a tuning-only hook in the copy and
+links the benchmark to its private static archive. Each candidate runs in a
+fresh process. The probe reads the active `DYNAMIC_ARCH` table. Check the
+reported core on your machine. The default candidate cores are Haswell, Zen
+and Cooper Lake plus the OpenBLAS fallback. Use `--cores HASWELL` for the
+smaller [CI build](.github/workflows/ci.yml). The adapter uses internal
+OpenBLAS fields and may require changes for other revisions.
+
+- Choose one real precision per study with `--precision fp32` or `--precision fp64`.
+  Explicit `--shape MxNxK` options override dimensions in prose. The maximum
+  is 16 shapes with each dimension up to 8192. Without shapes the defaults are
+  512 and 1024 cubes.
+- Each shape has one warmup and three timed GEMMs. The benchmark checks every
+  output against independent dot products on periodic integer inputs and
+  reports the geometric mean GFLOPS across shapes. Bayesmith takes the median
+  over three processes per proposal.
+- This is a single-threaded screening experiment. P uses the active kernel's
+  row unroll, Q and R use steps of 16. The adapter never raises a dimension
+  above the detected stock value. TPE also restricts redundant large R values
+  while retaining the baseline. This conservative space can exclude better
+  settings. Check buffer limits, other core types, production inputs, thread
+  counts and a clean build without the hook before submitting a patch.
+
+### NVIDIA cuBLASLt
+
+Use a GPU machine with a compatible driver, CUDA toolkit, nvcc and cuBLASLt.
+Select a device with `CUDA_VISIBLE_DEVICES` before building and keep it fixed.
+Use the wheel on the target host. The supplied CPU container has no CUDA SDK.
+
+```sh
+study=outputs/gpu-gemm
+bayesmith generate --target cublaslt --cuda-root /usr/local/cuda \
+  --prompt 'Minimize BF16 GEMM latency with FP32 accumulation for 4096x4096x4096' \
+  --workspace-mib 64 --max-trials 20 --out "$study"
+cat "$study"/{PLAN.md,config.yaml,benchmark.cu,build.py}
+bayesmith build "$study"
+cat "$study"/build_receipt.json
+bayesmith run "$study"
+bayesmith verify "$study" --pairs 5
+bayesmith report "$study" --json
+```
+
+This experimental adapter tunes one column-major, non-transposed GEMM shape
+per study. It asks [cuBLASLt](https://docs.nvidia.com/cuda/cublas/index.html)
+for up to 64 heuristic configurations and filters by support and workspace.
+The first accepted configuration is the baseline. Fewer than two distinct
+choices stops the build. The study compares complete algorithm descriptors
+with Optuna TPE. It does not rewrite proprietary kernels. The benchmark uses
+two warmups, ten CUDA-event timed calls and a full FP32 output check.
+Available algorithms and benefits depend on the device and toolkit.
+
+### Generate a custom benchmark with a model
+
+Use `--target model` to request one Python, C, C++ or CUDA source file from
+a provider. The ordinary planner accepts data only. For example, after setting
+`GEMINI_API_KEY` in the environment, try a library that is already installed.
+
+```sh
+study=outputs/custom
+bayesmith generate --target model --provider gemini --max-trials 8 \
+  --prompt 'Write a Python benchmark for zlib. Tune compression level 1 to 9, baseline 1. Minimize compressed bytes on fixed input and require exact decompression.' \
+  --out "$study"
+cat "$study"/{PLAN.md,config.yaml,build.py,benchmark.py}
+```
+
+For your own repository, add `--project /path/to/repo --share-context` and
+describe the relevant function, input, knobs, allowed ranges and correctness
+reference. Only `--share-context` adds project excerpts and local environment
+facts to the live request. Read the full outgoing payload before approving.
+For offline authoring use `bayesmith prompt --target model --project /path/to/repo --brief brief.md`.
+An exported prompt with `--project` contains source excerpts. For a reproducible
+offline example, substitute the following generation commands for the API call.
+
+```sh
+study=outputs/offline-custom
+bayesmith example copy authored
+bayesmith generate --target model --local-only --brief authored/brief.md \
+  --llm-json authored/response.json --out "$study"
+cat "$study"/{PLAN.md,config.yaml,build.py,benchmark.py}
+```
+
+**Review the code before building.** Model output and project build scripts
+can execute arbitrary operations with your permissions. Use a disposable
+environment without credentials. The review flag records your decision to
+proceed. It provides no sandbox. After review, run the following commands.
+
+```sh
+bayesmith build "$study" --reviewed
+bayesmith run "$study"
+bayesmith verify "$study" --pairs 3
+bayesmith report "$study"
+```
+
+The model may request Make or CMake in a private project copy. Review paths,
+link libraries, the measurement, and the correctness check. Python gets
+a JSON object in `sys.argv[1]`. Native benchmarks get individual arguments
+in declared order. Python dependencies and system SDKs must already be
+available. Copies omit symlinks, common build artifacts and some private
+files. A project with custom build steps, links or generated dependencies
+may need manual adaptation. Model proposals can fail to build or measure
+the wrong thing. Generation never starts the experiment.
+
+### Repeat and interpret a study
+
+Use `bayesmith run "$study" --resume --budget 40` to extend a study to 40
+total proposals. Keep the generated files unchanged after building. Use a
+fresh directory when changing source, configuration, hardware or toolchain.
+
+By default `verify` checks recorded trials only. For built single-objective
+targets, `--pairs N` makes N additional baseline and challenger comparisons,
+alternating order. These evaluations are outside the search budget. The
+challenger is the best valid nonbaseline trial, even if the baseline won.
+The report separates the search outcome from the median difference and win
+count. Use independent workloads before claiming a speedup. Two-objective
+studies report their observed Pareto front and require a human tradeoff.
 
 ## Develop from a checkout
 
@@ -213,10 +366,10 @@ running the study. Model proposals can be wrong. Keep study directories separate
 ```
 
 - Use `--prompt -` to enter the scope at the terminal, or `--brief FILE` for longer text and YAML. Supply exactly one input. The existing rule-only path still understands simple parameter declarations offline.
-- The default model is `gemini-3.1-flash-lite`. Override it with `--model MODEL_ID`. Review the exact request before confirming. The model receives the brief, notes, schema and backend preference. Scanned files, environment files and benchmark scripts stay local.
+- The default model is `gemini-3.1-flash-lite`. Override it with `--model MODEL_ID`. Review the exact request before confirming. The model receives the brief, notes, schema and backend preference. By default, scanned files, environment files and benchmark scripts stay local. The separate `--share-context` option adds project excerpts and machine metadata.
 - `--research` explicitly enables [Google Search grounding](https://ai.google.dev/gemini-api/docs/google-search) for a compatible Gemini model. Queries can expose details from the request and may cost extra. A model might return no sources. Inspect `retrieved_sources` in `provenance.json`. Web results never register executable methods. Incompatible requests fail without retrying.
 - `--max-trials N` caps the initial generated budget even if a model suggests more. It does not increase a smaller budget. You can later revise it deliberately in the runner.
-- With no `--benchmark`, the generator still creates a synthetic study. To evaluate a new target, supply a trusted benchmark or configure a command in `config.yaml`. A language model cannot establish your correctness check or the fastest configuration from prose alone.
+- Without `--benchmark` or `--target`, the generator creates a synthetic study. To evaluate a new target, select an integration, supply a trusted benchmark or configure a command in `config.yaml`. A language model cannot establish your correctness check or the fastest configuration from prose alone.
 
 ### Try two objectives offline
 
@@ -253,8 +406,7 @@ your target hardware. The tiny search space is for demonstration.
 
 A model can translate prose into parameter ranges, objectives, constraints,
 landscape, trial budget and questions. The CLI validates the response. Explicit YAML
-fields take precedence. The model cannot provide executable code or select arbitrary
-framework imports. The harness runs without API access.
+fields take precedence. The default schema rejects executable code. The separate `--target model` schema accepts one reviewable benchmark. The harness runs without API access.
 
 For a talk without network access, try the included prose and example model response.
 Use the exported prompt with your preferred model to replace the sample JSON.
@@ -353,9 +505,11 @@ inherit your permissions. The timeout and job settings do not provide sandboxing
 
 `verify.py` summarizes the trial log. Its bootstrap describes the mean across
 observations. It cannot demonstrate a significant improvement for the selected
-winner. Paired verification and automated discovery are on the [roadmap](ROADMAP.md).
+winner. Use `verify --pairs N` for fresh comparisons on built scalar targets. Autonomous discovery remains on the [roadmap](ROADMAP.md).
 
 ## Examples
+
+- `examples/authored/` contains a reviewable offline model response with a Python benchmark.
 
 - `examples/pareto/` supplies a two-objective zlib benchmark and offline proposal.
 - `examples/sktime_airline/` tunes a seasonal forecast and checks a held-out year.

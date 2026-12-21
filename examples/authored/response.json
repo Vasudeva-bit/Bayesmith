@@ -1,0 +1,32 @@
+{
+  "parameters": [
+    {
+      "name": "level",
+      "type": "integer",
+      "bounds": [
+        1,
+        9
+      ],
+      "baseline": 1
+    }
+  ],
+  "objectives": [
+    {
+      "name": "bytes",
+      "direction": "minimize"
+    }
+  ],
+  "budget_trials": 6,
+  "strategy": {
+    "backend": "optuna",
+    "surrogate": "tpe",
+    "acquisition": "tpe",
+    "startup_trials": 3,
+    "rationale": "Small ordered integer space with compression thresholds."
+  },
+  "benchmark": {
+    "language": "python",
+    "correctness": "Decompress each result and compare every byte with the input.",
+    "source": "\"\"\"Illustrative offline response. Review before running.\"\"\"\nimport json\nimport sys\nimport zlib\n\nlevel = json.loads(sys.argv[1])[\"level\"]\ndata = b\"\".join(f\"sample {i % 113}: {i % 19} records\\n\".encode() for i in range(20000))\nencoded = zlib.compress(data, level)\nif zlib.decompress(encoded) != data:\n    print(json.dumps({\"status\": \"CORRECTNESS_FAIL\"}))\nelse:\n    print(json.dumps({\"objective\": len(encoded), \"metrics\": {\"input_bytes\": len(data)}}))\n"
+  }
+}

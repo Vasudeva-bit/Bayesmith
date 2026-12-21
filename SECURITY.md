@@ -22,4 +22,14 @@ Gemini uses `GEMINI_API_KEY`. The OpenAI-compatible client uses
 terminal or a private brief file to avoid storing the prompt in shell history.
 Enabling `--research` allows provider-generated searches outside the original
 model request. Never enable it for confidential details. Web sources and
-model-written rationale require review. No model can add an executable method.
+model-written rationale require review. The optimizer catalog accepts no model-defined methods.
+
+Only `--target model` accepts benchmark code. A model can write arbitrary code
+in this mode, including via offline JSON. Review source, compiler inputs,
+project build scripts, dependencies and correctness checks before passing
+`build --reviewed`. A project copy protects against ordinary in-tree builds.
+Code running with your account can still access your files and network.
+Use an isolated environment with no secrets or writable host mounts.
+`--share-context` adds source excerpts and machine facts to an API request.
+Check for embedded credentials and proprietary data before confirming.
+Exporting an offline prompt with `--project` also includes excerpts.

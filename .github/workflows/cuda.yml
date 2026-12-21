@@ -1,0 +1,27 @@
+name: Compile cuBLASLt adapter
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - src/bayesmith/codegen/templates/native/cublaslt.cu
+      - .github/workflows/cuda.yml
+  pull_request:
+    paths:
+      - src/bayesmith/codegen/templates/native/cublaslt.cu
+      - .github/workflows/cuda.yml
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and link with NVIDIA CUDA 12.8.1 without running a GPU workload
+        run: |
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE/src/bayesmith/codegen/templates/native:/src:ro" \
+            nvidia/cuda@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66 \
+            nvcc -std=c++17 -O3 /src/cublaslt.cu -lcublasLt -o /tmp/benchmark
