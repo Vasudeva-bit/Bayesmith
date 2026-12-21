@@ -14,7 +14,7 @@ rules:
   - rule_id: R_PRE_EVAL_REPARAM
     when: stepped_or_constraints
     recommend_method_id: pre_eval_filter
-    rationale: Use native stepped integer distributions and reject known-invalid points before evaluation.
+    rationale: Keep integers on the declared lattice and reject known-invalid points before evaluation.
     citation_keys: [optuna]
     status: heuristic
   - rule_id: R_TPE_FALLBACK
@@ -50,6 +50,60 @@ rules:
   - rule_id: R_SMOOTH_GP
     when: smooth_numeric
     recommend_method_id: optuna_gp
-    rationale: For a smooth numeric search of at most ten dimensions, try Optuna GPSampler with its native Matérn 5/2 ARD kernel and log expected improvement. The cutoff is heuristic.
+    rationale: Use Optuna GPSampler with its native Matérn 5/2 ARD kernel and log expected improvement. Review smoothness and cost assumptions.
     citation_keys: [optuna_gp_api]
+    status: heuristic
+  - rule_id: R_BO_SINGLE_TASK_GP
+    when: botorch_backend
+    recommend_method_id: single_task_gp
+    rationale: Fit one standardized SingleTaskGP per objective with inferred observation noise.
+    citation_keys: [botorch_models]
+    status: heuristic
+  - rule_id: R_BO_MATERN32_ARD
+    when: matern32
+    recommend_method_id: matern32_ard
+    rationale: A Matérn 3/2 ARD kernel allows less smooth functions than Matérn 5/2.
+    citation_keys: [gpml2006]
+    status: heuristic
+  - rule_id: R_BO_RBF_ARD
+    when: rbf
+    recommend_method_id: rbf_ard
+    rationale: Use a smooth squared exponential kernel with a separate length scale per dimension.
+    citation_keys: [gpml2006]
+    status: heuristic
+  - rule_id: R_BO_QLOGEI
+    when: qlogei
+    recommend_method_id: qLogEI
+    rationale: Use log expected improvement over the best observed utility for one objective.
+    citation_keys: [botorch_acquisition, ament2023]
+    status: heuristic
+  - rule_id: R_BO_QLOGNEI
+    when: qlognei
+    recommend_method_id: qLogNEI
+    rationale: Integrate uncertainty in noisy single-objective baseline observations.
+    citation_keys: [botorch_acquisition, ament2023]
+    status: heuristic
+  - rule_id: R_BO_QLOGNEHVI
+    when: qlognehvi
+    recommend_method_id: qLogNEHVI
+    rationale: Compare noisy Pareto improvements in log space for better numerical stability.
+    citation_keys: [botorch_acquisition, daulton2021, ament2023]
+    status: heuristic
+  - rule_id: R_BO_QNEHVI
+    when: qnehvi
+    recommend_method_id: qNEHVI
+    rationale: Use classical noisy hypervolume improvement by explicit request. Prefer qLogNEHVI for numerical stability.
+    citation_keys: [botorch_acquisition, daulton2021]
+    status: heuristic
+  - rule_id: R_SKLEARN_GP
+    when: sklearn_backend
+    recommend_method_id: sklearn_gp
+    rationale: Fit a GaussianProcessRegressor with normalized targets and learned white noise.
+    citation_keys: [sklearn_gp]
+    status: established
+  - rule_id: R_SKLEARN_UCB
+    when: sklearn_backend
+    recommend_method_id: ucb
+    rationale: Rank feasible candidates by predicted utility plus two standard deviations. The exploration coefficient is heuristic.
+    citation_keys: [gp_ucb]
     status: heuristic

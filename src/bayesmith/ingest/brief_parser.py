@@ -21,9 +21,10 @@ def parse_brief(
     env_path: str | None = None,
     proposal: dict[str, Any] | None = None,
     *,
+    inline_text: str | None = None,
     scanned_constants: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[ProblemProfile, str]:
-    text = Path(path).read_text(encoding="utf-8")
+    text = inline_text if inline_text is not None else Path(path).read_text(encoding="utf-8")
     blocks = re.findall(r"```(?:yaml|yml)\s*\n(.*?)```", text, flags=re.IGNORECASE | re.DOTALL)
     data: dict[str, Any] = {}
     for block in blocks:

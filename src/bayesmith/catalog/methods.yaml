@@ -53,3 +53,48 @@ methods:
     status: heuristic
     citation_keys: [optuna_gp_api]
     backend_bindings: {optuna: {callable: optuna.samplers.GPSampler, kwargs: {seed: 2026}}}
+  single_task_gp:
+    category: surrogate
+    rule_ids: [R_BO_SINGLE_TASK_GP]
+    status: established
+    citation_keys: [botorch_models]
+  matern32_ard:
+    category: kernel
+    rule_ids: [R_BO_MATERN32_ARD]
+    status: established
+    citation_keys: [gpml2006]
+  rbf_ard:
+    category: kernel
+    rule_ids: [R_BO_RBF_ARD]
+    status: established
+    citation_keys: [gpml2006]
+  qLogEI:
+    category: acquisition
+    rule_ids: [R_BO_QLOGEI]
+    status: established
+    citation_keys: [botorch_acquisition, ament2023]
+  qLogNEI:
+    category: acquisition
+    rule_ids: [R_BO_QLOGNEI]
+    status: established
+    citation_keys: [botorch_acquisition, ament2023]
+  qLogNEHVI:
+    category: acquisition
+    rule_ids: [R_BO_QLOGNEHVI]
+    status: established
+    citation_keys: [botorch_acquisition, daulton2021, ament2023]
+  qNEHVI:
+    category: acquisition
+    rule_ids: [R_BO_QNEHVI]
+    status: established
+    citation_keys: [botorch_acquisition, daulton2021]
+  sklearn_gp:
+    category: surrogate
+    rule_ids: [R_SKLEARN_GP]
+    status: established
+    citation_keys: [sklearn_gp]
+  ucb:
+    category: acquisition
+    rule_ids: [R_SKLEARN_UCB]
+    status: heuristic
+    citation_keys: [gp_ucb]

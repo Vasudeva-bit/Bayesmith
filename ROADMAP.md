@@ -7,6 +7,12 @@ bundle offline or with optional model assistance. The engineer reviews, runs
 and validates it. The report summarizes recorded observations. Independent
 confirmation remains the engineer’s responsibility.
 
+## 1.1 — assisted experiment design
+
+Engineers can provide plain English to Gemini with optional search, review a
+validated strategy and choose Optuna, BoTorch or scikit-learn. Studies with
+two objectives report their observed Pareto front.
+
 ## 2.0 — proposed autonomous workflow
 
 - Discover and rank tunable scopes in a host project, including safety and cost estimates.
@@ -19,6 +25,6 @@ confirmation remains the engineer’s responsibility.
 ## Research and contributions
 
 Compare planner recommendations against strong baselines on shared workloads.
-Explore more kernels, acquisition functions, feasibility models, BoTorch and
-SMAC adapters, multi-objective and multi-fidelity studies. Community rule packs,
+Explore more kernels, acquisition functions, feasibility models, a runnable
+SMAC adapter, higher-dimensional Pareto fronts and multi-fidelity studies. Community rule packs,
 domain examples and IDE integration are welcome proposals.

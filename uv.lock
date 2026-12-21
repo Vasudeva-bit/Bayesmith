@@ -135,6 +135,7 @@ botorch = [
     { name = "botorch", version = "0.16.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "botorch", version = "0.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "gpytorch" },
+    { name = "optuna" },
     { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
@@ -158,31 +159,43 @@ llm = [
 optuna = [
     { name = "optuna" },
 ]
+sklearn = [
+    { name = "optuna" },
+    { name = "scikit-learn", version = "1.7.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "scikit-learn", version = "1.9.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
+    { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
 smac = [
     { name = "smac" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "botorch", marker = "extra == 'botorch'", specifier = ">=0.13,<1" },
-    { name = "gpytorch", marker = "extra == 'botorch'", specifier = ">=1.13" },
+    { name = "botorch", marker = "extra == 'botorch'", specifier = ">=0.16.1,<0.19" },
+    { name = "gpytorch", marker = "extra == 'botorch'", specifier = ">=1.14" },
     { name = "httpx", marker = "extra == 'llm'", specifier = ">=0.27" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.13" },
+    { name = "optuna", marker = "extra == 'botorch'", specifier = "==5.0.0" },
     { name = "optuna", marker = "extra == 'gp'", specifier = "==5.0.0" },
     { name = "optuna", marker = "extra == 'optuna'", specifier = "==5.0.0" },
+    { name = "optuna", marker = "extra == 'sklearn'", specifier = "==5.0.0" },
     { name = "pydantic", specifier = ">=2.7,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=7" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", specifier = ">=13" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.17" },
+    { name = "scikit-learn", marker = "extra == 'sklearn'", specifier = ">=1.4,<2" },
     { name = "scipy", marker = "extra == 'gp'", specifier = ">=1.12" },
+    { name = "scipy", marker = "extra == 'sklearn'", specifier = ">=1.12" },
     { name = "smac", marker = "extra == 'smac'", specifier = ">=2.2,<3" },
     { name = "torch", marker = "extra == 'botorch'", specifier = ">=2.5" },
     { name = "torch", marker = "extra == 'gp'", specifier = ">=2.5" },
     { name = "typer", specifier = ">=0.12" },
 ]
-provides-extras = ["botorch", "dev", "gp", "llm", "optuna", "smac"]
+provides-extras = ["botorch", "dev", "gp", "llm", "optuna", "sklearn", "smac"]
 
 [[package]]
 name = "botorch"

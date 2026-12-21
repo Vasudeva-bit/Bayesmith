@@ -72,3 +72,10 @@ If publication failed before creating a tag, fix the cause and run **CI**
 manually on `main` with the matching `release_tag`. Check for a partial image or
 draft release first. The job refuses to reuse an existing Git tag. If a
 published release needs changes, use a new version.
+
+## Exercise the 1.1 GP adapters
+
+Install CPU PyTorch and then `python -m pip install -e '.[dev,llm,gp,botorch,sklearn]'`.
+Run `python -m pytest tests/test_v11.py`. These tests fit actual models and
+mock provider traffic. They need no API keys. The release image also runs
+`tests/check_release.py` offline against the installed wheel.

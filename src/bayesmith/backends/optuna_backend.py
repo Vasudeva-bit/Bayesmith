@@ -6,6 +6,7 @@ from typing import Any
 
 from bayesmith.backends.base import BackendAdapter
 from bayesmith.backends.introspection import inspect_backend
+from bayesmith.planner.strategy import resolve_strategy
 from bayesmith.schemas.profile import ProblemProfile
 
 
@@ -24,17 +25,9 @@ class OptunaBackend(BackendAdapter):
         return inspect_backend("optuna")
 
     def build_study_config(self, profile: ProblemProfile, seed: int = 2026) -> dict[str, Any]:
-        # The planner also imports backend capability data during initialization.
-        from bayesmith.planner.rule_engine import plan
-
-        maximize = profile.objectives[0].direction == "maximize" if profile.objectives else True
-        gp = any(r["method"] == "optuna_gp" for r in plan(profile, self.name))
-        startup = min(
-            profile.budget_trials,
-            10,
-            len(profile.parameters) + 2,
-            max(3, profile.budget_trials // 3),
-        )
+        strategy = resolve_strategy(profile, "optuna")
+        gp = strategy.surrogate == "gp"
+        startup = startup_count(profile)
         return {
             "sampler": "GPSampler" if gp else "TPESampler",
             "sampler_kwargs": {
@@ -44,5 +37,13 @@ class OptunaBackend(BackendAdapter):
             },
             "storage": "sqlite:///study.db",
             "study_name": "bayesmith",
-            "direction": "maximize" if maximize else "minimize",
+            "directions": [o.direction for o in profile.objectives],
         }
+
+
+def startup_count(profile: ProblemProfile) -> int:
+    if profile.strategy and profile.strategy.startup_trials:
+        return profile.strategy.startup_trials
+    return min(
+        profile.budget_trials, 10, len(profile.parameters) + 2, max(3, profile.budget_trials // 3)
+    )

@@ -16,12 +16,14 @@ with tarfile.open(sdist) as source:
 required = {
     "py.typed",
     "cli.py",
+    "planner/strategy.py",
+    "codegen/templates/gp_engine.py",
     "expressions.py",
     "planner/failures.py",
     "catalog/rules.yaml",
     "catalog/methods.yaml",
     "catalog/bibliography.yaml",
-    *(f"backends/capabilities/{name}.yaml" for name in ("optuna", "botorch", "smac3")),
+    *(f"backends/capabilities/{name}.yaml" for name in ("optuna", "botorch", "sklearn", "smac3")),
     *(
         f"codegen/templates/{name}.py"
         for name in ("evaluator", "run_study", "synthetic_objective", "verify")
@@ -39,6 +41,9 @@ for file in (
     "examples/sktime_airline/run.sh",
     "examples/sktime_airline/brief.md",
     "examples/prose/response.json",
+    "examples/pareto/response.json",
+    "examples/pareto/brief.md",
+    "examples/pareto/benchmark.py",
 ):
     assert file in source_files, file
     assert f"bayesmith/{file}" in wheel_files, file

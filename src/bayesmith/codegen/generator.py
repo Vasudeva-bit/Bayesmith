@@ -16,8 +16,9 @@ import yaml
 
 from bayesmith import __version__
 from bayesmith.backends.introspection import choose_backend, verify_component
-from bayesmith.backends.optuna_backend import OptunaBackend
+from bayesmith.backends.optuna_backend import OptunaBackend, startup_count
 from bayesmith.planner.rule_engine import plan
+from bayesmith.planner.strategy import resolve_strategy
 from bayesmith.schemas.plan import DroppedSuggestion
 from bayesmith.schemas.profile import ProblemProfile, build_constraint_namespace, constraints_pass
 
@@ -56,6 +57,8 @@ def generate(
     planner: str = "rule-only",
     llm_metadata: dict[str, Any] | None = None,
     benchmark: Path | None = None,
+    *,
+    inline_text: str | None = None,
 ) -> Path:
     if benchmark:
         if benchmark.suffix != ".py" or not benchmark.is_file():
@@ -70,8 +73,17 @@ def generate(
     if any(Path(x).is_dir() and dest.is_relative_to(Path(x).resolve()) for x in inputs or []):
         raise ValueError("choose an output directory outside the scanned code")
     checks: dict[str, Any] = {}
-    selected, introspection = choose_backend(backend)
-    study = OptunaBackend().build_study_config(profile)
+    strategy = resolve_strategy(profile, backend)
+    selected, introspection = choose_backend(strategy.backend)
+    if selected in ("botorch", "sklearn"):
+        study: dict[str, Any] = {
+            "sampler": "BoTorch" if selected == "botorch" else "SklearnGP",
+            "sampler_kwargs": {"n_startup_trials": startup_count(profile)},
+            "directions": [o.direction for o in profile.objectives],
+            "storage": "sqlite:///study.db",
+        }
+    else:
+        study = OptunaBackend().build_study_config(profile)
     fired = plan(profile, selected)
     methods_catalog = yaml.safe_load(
         (Path(__file__).parents[1] / "catalog" / "methods.yaml").read_text(encoding="utf-8")
@@ -81,7 +93,7 @@ def generate(
     )["references"]
 
     dropped_suggestions: list[dict[str, Any]] = []
-    if introspection.get(selected, {}).get("installed"):
+    if selected == "optuna" and introspection[selected].get("installed"):
         for r in fired:
             method_id = r["method"]
             method_info = methods_catalog.get(method_id, {})
@@ -108,7 +120,10 @@ def generate(
                         ).model_dump()
                     )
         if dropped_suggestions:
-            fallback = profile.model_copy(update={"landscape": "mixed_combinatorial"})
+            fallback = profile.model_copy(
+                update={"landscape": "mixed_combinatorial", "strategy": None}
+            )
+            strategy = resolve_strategy(fallback)
             study = OptunaBackend().build_study_config(fallback)
             fired = plan(fallback, selected)
             checks["tpe"] = verify_component(
@@ -117,6 +132,12 @@ def generate(
             if not checks["tpe"]["verified"]:
                 raise ValueError("Cannot verify fallback TPE sampler")
 
+    study["strategy"] = strategy.model_dump(exclude_none=True, exclude={"startup_trials"})
+    if selected != "optuna":
+        checks[selected] = {
+            "imports_verified": introspection[selected]["installed"],
+            "strategy": study["strategy"],
+        }
     defaults = {p.name: p.initial() for p in profile.parameters}
     caveat = ""
     if not profile.parameters:
@@ -129,8 +150,13 @@ def generate(
         "profile": profile.model_dump(
             mode="json",
             exclude_none=True,
-            exclude={"budget_trials": True, "parameters": {"__all__": {"baseline"}}},
+            exclude={
+                "strategy": True,
+                "budget_trials": True,
+                "parameters": {"__all__": {"baseline"}},
+            },
         ),
+        "strategy": study["strategy"],
         "sampler": study["sampler"],
         "n_startup_trials": study["sampler_kwargs"]["n_startup_trials"],
         "backend": selected,
@@ -187,6 +213,8 @@ def generate(
     template_dir = Path(__file__).parent / "templates"
     for name in ("evaluator.py", "run_study.py", "verify.py", "synthetic_objective.py"):
         shutil.copyfile(template_dir / name, dest / name)
+    if selected in ("botorch", "sklearn"):
+        shutil.copyfile(template_dir / "gp_engine.py", dest / "gp_engine.py")
     shutil.copyfile(template_dir.parents[1] / "expressions.py", dest / "expressions.py")
     shutil.copyfile(template_dir.parents[1] / "planner" / "failures.py", dest / "failures.py")
     table = "\n".join(
@@ -213,15 +241,50 @@ def generate(
         or "- [ ] Confirm parameter ranges, baseline, and target validity oracle."
     )
     notes = "\n".join(f"- {line}" for line in profile.engineer_notes) or "- None supplied."
+    missing = [
+        key
+        for key in ("optuna", "botorch", "sklearn")
+        if key in introspection and not introspection[key].get("installed")
+    ]
     warning = (
-        "\n> **Backend warning:** Optuna was not installed during generation. The bundle is configured for Optuna; install its pinned backend extra before running.\n"
-        if not introspection.get(selected, {}).get("installed")
+        f"> **Backend warning:** Install {', '.join(missing)} before running. See README.md."
+        if missing
         else ""
     )
-    backend_note = introspection.get("requested_backend_note", {})
-    backend_warning = (
-        f"\n> **Backend fallback:** {backend_note['reason']} Requested `{backend_note['requested']}`, generated `{backend_note['selected']}`.\n"
-        if backend_note
+    multi = len(profile.objectives) == 2
+    design = f"Surrogate **{strategy.surrogate}**, kernel **{strategy.kernel or 'not applicable'}**, acquisition **{strategy.acquisition}**."
+    if selected in ("botorch", "sklearn"):
+        design += " The GP ranks a bounded feasible Sobol pool at q=1. Optuna stores the trials. Failed trials are excluded from GP fitting."
+        if multi:
+            design += " Hypervolume uses a reference worse than the observed worst utility on each axis, recalculated after each evaluation."
+    if not multi:
+        design += " qNEHVI requires competing objectives and does not apply to a scalar score."
+    else:
+        design += (
+            " Inspect the observed Pareto front. There is no single winner without a preference."
+        )
+    if strategy.rationale:
+        design += "\n\nProposed rationale (review before running)\n\n" + strategy.rationale
+    sources = (llm_metadata or {}).get("sources", [])
+    if (llm_metadata or {}).get("research_requested"):
+        design += f"\n\nGoogle Search was enabled. {len(sources)} grounding sources returned. See provenance.json. These are unverified context."
+    failure_text = (
+        "Failed trials are omitted from fitting."
+        if multi or selected != "optuna"
+        else "After a valid observation, failures receive a direction-aware penalty for training. Imputed values never become reported results."
+    )
+    benchmark_format = (
+        "a JSON object with an `objectives` mapping containing both named finite numbers"
+        if multi
+        else "a finite number or JSON with `status` and `objective`"
+    )
+    extras = (
+        " 'botorch>=0.16.1,<0.19'"
+        if selected == "botorch"
+        else " 'scikit-learn>=1.4,<2' 'scipy>=1.12'"
+        if selected == "sklearn"
+        else " scipy torch"
+        if config["sampler"] == "GPSampler"
         else ""
     )
     dropped_warning = (
@@ -244,11 +307,12 @@ def generate(
 
 ## Recommendation
 
-Backend: **{selected}** (generator version {__version__}; installed version {introspection.get(selected, {}).get("version", "not installed")}). Selected sampler **{config["sampler"]}**. The startup target includes the baseline and uses a third of the budget rounded down, with a minimum of three and caps at the budget, dimensions + 2 and ten. This heuristic sets {config["n_startup_trials"]} startup observations. {"The budget allows startup only." if config["n_startup_trials"] == config["budget_trials"] else ""} It does not establish a minimum budget or an optimal method. TPE uses density estimates without a separate GP kernel. The optional GP uses the framework's built-in kernel and acquisition.
+Backend **{selected}**, sampler **{config["sampler"]}**. {design}
+
+The startup target is {config["n_startup_trials"]} observations including the baseline. {"The budget allows startup only." if config["n_startup_trials"] == config["budget_trials"] else ""} This is a heuristic. It does not establish a minimum trial count or an optimal method.
 {caveat}
 The harness does not execute the target in the optimizer process.
 {warning}
-{backend_warning}
 {dropped_warning}
 ## Profile
 
@@ -262,7 +326,7 @@ Landscape: `{profile.landscape}`. Objectives: {", ".join(f"{o.name} ({o.directio
 
 {constraint_list}
 
-Pre-evaluation constraints are evaluated before the evaluator subprocess. Stepped integers are sampled on their declared lattice. Trial 0 must be feasible. Black-box failures are labeled and excluded from best-result reporting. To keep a scalar optimizer usable, failures receive direction-aware worst-valid-observation imputation minus/plus {config["imputation_margin_fraction"]:.0%} of observed valid range; this is a **heuristic**, with failed observations excluded until valid data exist. Imputed values never become reported results or noise estimates. A feasibility classifier is documented as an alternative but is not selected by this backend adapter.
+Pre-evaluation constraints are evaluated before the evaluator subprocess. Stepped integers are sampled on their declared lattice. Trial 0 must be feasible. Black-box failures are labeled and excluded from best-result reporting. {failure_text}
 
 ## Component audit
 
@@ -295,12 +359,26 @@ Hardware context: `{profile.hardware_context.model_dump_json(exclude_none=True)}
 The trial budget counts all proposals. Repeated and infeasible points skip evaluation. After a skip the runner tries a seeded random feasible point (up to 128 draws, a heuristic), recorded as `feasible_random`. The generated config caps the study at {config["hard_caps"]["budget_trials"]} trials, {config["hard_caps"]["wall_time_seconds"]} seconds, and {config["hard_caps"]["per_trial_timeout_seconds"]} seconds per trial. Builds default to at most {config["max_build_jobs"]} jobs and commands use `nice` {config["nice"]}. CPU pinning is optional and unset. Review `config.yaml` and the evaluator command before using `--mode real`. Builds should use an isolated source copy/worktree and a parameter-keyed cache; the generic command-only runner will not edit or build a host tree for you.
 """
     (dest / "PLAN.md").write_text(plan_md, encoding="utf-8")
-    input_paths = inputs or [brief_path]
+    input_paths = inputs if inputs is not None else [brief_path]
     hashes = {str(path): _hash(path) for path in _input_files(input_paths)}
+    if inline_text is not None:
+        hashes["inline_prompt"] = hashlib.sha256(inline_text.encode()).hexdigest()
     if benchmark:
         hashes[str(benchmark.resolve())] = _hash(dest / "benchmark.py")
     libraries = {}
-    for distribution in ("pydantic", "PyYAML", "typer", "rich", "numpy", "scipy", "torch", "httpx"):
+    for distribution in (
+        "pydantic",
+        "PyYAML",
+        "typer",
+        "rich",
+        "numpy",
+        "scipy",
+        "torch",
+        "httpx",
+        "botorch",
+        "gpytorch",
+        "scikit-learn",
+    ):
         try:
             libraries[distribution] = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
@@ -317,7 +395,7 @@ The trial budget counts all proposals. Repeated and infeasible points skip evalu
         "selected_backend": selected,
         "fired_rules": fired,
         "dropped_suggestions": dropped_suggestions,
-        "retrieved_sources": [],
+        "retrieved_sources": sources,
         "profile": profile.model_dump(mode="json"),
         "component_checks": checks,
         "study": study,
@@ -331,20 +409,20 @@ The trial budget counts all proposals. Repeated and infeasible points skip evalu
     (dest / "README.md").write_text(
         f"""# Generated Bayesmith harness
 
-Source brief `{Path(brief_path).name}` • {profile.problem}
+Source `{"inline prompt" if inline_text is not None else Path(brief_path).name}` • {profile.problem}
 
 Review [PLAN.md](PLAN.md) first. Confirm the baseline, bounds, constraints, objective direction
 and assumptions in [config.yaml](config.yaml). Keep separate directories for synthetic and real studies.
 
 ```sh
-python -m pip install 'optuna==5.0.0' PyYAML{" scipy torch" if config["sampler"] == "GPSampler" else ""}
+python -m pip install 'optuna==5.0.0' PyYAML{extras}
 python run_study.py --mode synthetic
 python verify.py --mode synthetic
 ```
 
 If you supplied `--benchmark`, review `benchmark.py` and install its dependencies. Otherwise set `evaluator.command` to an argument list in a trusted isolated
 `evaluator.cwd`. Map parameters explicitly using `parameter_env` (parameter to environment name).
-The benchmark must check correctness and print a finite number or JSON with `status` and `objective`
+The benchmark must check correctness and print {benchmark_format}
 on its last line. Aggregate workloads there. Commands run with your permissions.
 For `build_per_trial`, set `build_command`, list source files in `build_inputs` and use
 `{{artifact}}` as build output and benchmark executable. Use `{{P}}` etc. for arguments.

@@ -56,7 +56,7 @@ def test_scriptable_commands():
     assert json.loads(invoke("rules", "lint", "--json"))["rules"] > 0
     info = json.loads(invoke("inspect-backends", terminal_width=20, color=True))
     assert info["optuna"]["installed"]
-    assert set(info) == {"optuna", "botorch", "smac3"}
+    assert set(info) == {"optuna", "botorch", "sklearn", "smac3"}
 
 
 def test_scanned_step_and_infeasible_baseline(tmp_path):

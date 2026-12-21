@@ -11,7 +11,12 @@ from typing import Any
 
 def inspect_backend(name: str, timeout: float = 5.0) -> dict[str, Any]:
     """Inspect whether a backend package is installed, its version, and basic instantiation."""
-    packages = {"optuna": "optuna", "botorch": "botorch", "smac3": "smac"}
+    packages = {
+        "optuna": "optuna",
+        "botorch": "botorch",
+        "smac3": "smac",
+        "sklearn": "scikit-learn",
+    }
     package = packages.get(name, name)
     try:
         version = importlib.metadata.version(package)
@@ -26,8 +31,10 @@ def inspect_backend(name: str, timeout: float = 5.0) -> dict[str, Any]:
         "print(json.dumps({'callable': callable(c), 'instantiated': s is not None, "
         "'signature': str(inspect.signature(c))}))\n"
         if name == "optuna"
-        else "import importlib; importlib.import_module('botorch')"
+        else "from botorch.acquisition.logei import qLogExpectedImprovement, qLogNoisyExpectedImprovement; from botorch.acquisition.multi_objective.logei import qLogNoisyExpectedHypervolumeImprovement; from botorch.acquisition.multi_objective.monte_carlo import qNoisyExpectedHypervolumeImprovement; from botorch.models import SingleTaskGP, ModelListGP"
         if name == "botorch"
+        else "from sklearn.gaussian_process import GaussianProcessRegressor"
+        if name == "sklearn"
         else "import importlib; importlib.import_module('smac')"
     )
     try:
@@ -178,20 +185,11 @@ print(json.dumps(result))
 
 
 def choose_backend(requested: str) -> tuple[str, dict[str, Any]]:
-    """Choose optimization backend based on requested backend and introspection results.
-
-    Only Optuna has a complete runnable adapter in v1. Requesting an unimplemented
-    backend logs an explicit fallback note and selects optuna with fallback provenance.
-    """
+    """Optuna stores trials for both native and BoTorch-generated candidates."""
     results: dict[str, Any] = {"optuna": inspect_backend("optuna")}
-    if requested in {"botorch", "smac3"}:
-        results[requested] = inspect_backend(requested)
-        results["requested_backend_note"] = {
-            "requested": requested,
-            "selected": "optuna",
-            "reason": f"{requested} is inspection-only in this v1; its harness adapter is not implemented.",
-        }
-    elif requested == "auto" and not results["optuna"]["installed"]:
-        results["botorch"] = inspect_backend("botorch")
-        results["smac3"] = inspect_backend("smac3")
+    if requested in ("botorch", "sklearn"):
+        results[requested] = inspect_backend(requested, timeout=20)
+        return requested, results
+    if requested not in ("auto", "optuna"):
+        raise ValueError(f"{requested} is inspection-only. Choose optuna, botorch or sklearn.")
     return "optuna", results

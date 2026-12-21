@@ -18,4 +18,4 @@ capabilities:
 limitations:
   - "The optional GPSampler uses its built-in kernel and acquisition."
   - "The generic adapter filters known constraints after ask; it logs/rejects before evaluation but is not a feasible-candidate sampler."
-  - "The runner currently implements single objective only."
+  - "TPE supports one or two objectives in this runner. GPSampler is scalar only."

@@ -1,21 +1,25 @@
-# Bayesmith 1.0
+# Bayesmith 1.1
 
 Turn an engineer’s tuning brief into a standalone Bayesian optimization experiment.
 You specify what can change, what counts as correct, and what to measure.
 Bayesmith generates a plan with citations, an editable configuration, a resumable
 Optuna study, an evaluator and a report script. You review and run them.
 
+[Plan from plain English](#plan-from-plain-english-with-gemini) ·
+[Try two objectives offline](#try-two-objectives-offline) ·
+[Compare backends](#what-the-planner-chooses)
+
 ## Install from GitHub and run a real study
 
 Start in an empty directory on Linux or WSL with Python 3.12 and Bash.
-The [v1.0.0 release](https://github.com/Vasudeva-bit/Bayesmith/releases/tag/v1.0.0)
+The [v1.1.0 release](https://github.com/Vasudeva-bit/Bayesmith/releases/tag/v1.1.0)
 includes a wheel with the CLI, examples and harness templates. These commands
 need no checkout, API key or Python code of your own.
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install 'bayesmith[optuna] @ https://github.com/Vasudeva-bit/Bayesmith/releases/download/v1.0.0/bayesmith-1.0.0-py3-none-any.whl' 'sktime==0.40.1'
+python -m pip install 'bayesmith[optuna,llm] @ https://github.com/Vasudeva-bit/Bayesmith/releases/download/v1.1.0/bayesmith-1.1.0-py3-none-any.whl' 'sktime==0.40.1'
 bayesmith --version
 bayesmith demo sktime
 ```
@@ -33,13 +37,13 @@ explains what your own benchmark must provide.
 
 ### Run with Docker
 
-The Linux amd64 image includes the forecasting dependencies. Run this from
+The Linux amd64 image includes CPU PyTorch, BoTorch, scikit-learn, the model client and the forecasting dependencies. Run this from
 an empty directory to retain the reports on the host. After pulling the image,
 the demo works offline.
 
 ```sh
 docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/work" \
-  ghcr.io/vasudeva-bit/bayesmith:1.0.0 demo sktime
+  ghcr.io/vasudeva-bit/bayesmith:1.1.0 demo sktime
 ```
 
 ## Develop from a checkout
@@ -171,9 +175,83 @@ historical PR table describes its authors’ setup. The fixtures, bounds, and pa
 limit are illustrative. Confirm precision, buffer limits, topology and correctness
 before adapting them to a library.
 
-## Optional language model input
+## Plan from plain English with Gemini
 
-A model can translate prose into parameter ranges, a scalar objective, constraints,
+Describe the scope you already identified. Include the knobs, valid ranges,
+baseline, correctness checks, measurement noise and budget when known.
+The default planner stays offline. `--provider gemini` enables a reviewed
+[Gemini API](https://ai.google.dev/api/generate-content) request. Get a key
+from [Google AI Studio](https://aistudio.google.com/apikey). Availability,
+quotas and charges depend on the model and account.
+
+The following example works from a clean directory after installing the
+release. It uses the packaged sktime workload so you can test a model-generated
+plan without writing a benchmark. The key stays out of shell history in Bash.
+
+```sh
+bayesmith example copy sktime_airline
+read -rsp 'Gemini API key: ' GEMINI_API_KEY && export GEMINI_API_KEY
+echo
+bayesmith generate --provider gemini --backend optuna --max-trials 12 \
+  --prompt 'Tune sktime NaiveForecaster with the mean strategy. Minimize validation_MAE. Use exactly two parameters. sp is categorical with choices 1, 3, 6, 12 and baseline 1. window_length ranges from 12 to 60 in steps of 6 with baseline 36. Require window_length % sp == 0. Use TPE and at most 12 proposals. Reserve 1960 for the holdout.' \
+  --benchmark sktime_airline/benchmark.py --out outputs/forecast-plan
+unset GEMINI_API_KEY
+cat outputs/forecast-plan/PLAN.md
+cat outputs/forecast-plan/config.yaml
+```
+
+Confirm the names, baseline, legal ranges, objective and trial budget before
+running the study. Model proposals can be wrong. Keep study directories separate.
+
+```sh
+(
+  cd outputs/forecast-plan &&
+  python run_study.py --mode real &&
+  python verify.py --mode real &&
+  python benchmark.py --holdout
+)
+```
+
+- Use `--prompt -` to enter the scope at the terminal, or `--brief FILE` for longer text and YAML. Supply exactly one input. The existing rule-only path still understands simple parameter declarations offline.
+- The default model is `gemini-3.1-flash-lite`. Override it with `--model MODEL_ID`. Review the exact request before confirming. The model receives the brief, notes, schema and backend preference. Scanned files, environment files and benchmark scripts stay local.
+- `--research` explicitly enables [Google Search grounding](https://ai.google.dev/gemini-api/docs/google-search) for a compatible Gemini model. Queries can expose details from the request and may cost extra. A model might return no sources. Inspect `retrieved_sources` in `provenance.json`. Web results never register executable methods. Incompatible requests fail without retrying.
+- `--max-trials N` caps the initial generated budget even if a model suggests more. It does not increase a smaller budget. You can later revise it deliberately in the runner.
+- With no `--benchmark`, the generator still creates a synthetic study. To evaluate a new target, supply a trusted benchmark or configure a command in `config.yaml`. A language model cannot establish your correctness check or the fastest configuration from prose alone.
+
+### Try two objectives offline
+
+The zlib example ships with a sample model response and a small benchmark.
+It searches compression levels, checks round trips, and minimizes both bytes
+and elapsed nanoseconds. For CPU-only Linux, you can install CPU PyTorch
+first to avoid a large GPU dependency download.
+
+```sh
+python -m pip install 'torch>=2.5' --index-url https://download.pytorch.org/whl/cpu
+python -m pip install 'bayesmith[botorch] @ https://github.com/Vasudeva-bit/Bayesmith/releases/download/v1.1.0/bayesmith-1.1.0-py3-none-any.whl'
+bayesmith example copy pareto
+bayesmith generate --brief pareto/brief.md --llm-json pareto/response.json \
+  --local-only --benchmark pareto/benchmark.py --out outputs/compression
+cat outputs/compression/PLAN.md
+(
+  cd outputs/compression &&
+  python run_study.py --mode real &&
+  python verify.py --mode real &&
+  cat VERIFICATION_REPORT.md
+)
+```
+
+The benchmark prints a JSON object such as
+`{"objectives":{"bytes":13800,"time_ns":1250000}}` on its last line.
+Both names must match the brief. The report keeps each measured configuration
+for which no other configuration is at least as good on both metrics and
+strictly better on one. See `pareto_front` in `results.json`. The `best` field
+is null because choosing a point depends on your tradeoff. Repeat timing on
+your target hardware. The tiny search space is for demonstration.
+
+### Offline JSON and other model APIs
+
+
+A model can translate prose into parameter ranges, objectives, constraints,
 landscape, trial budget and questions. The CLI validates the response. Explicit YAML
 fields take precedence. The model cannot provide executable code or select arbitrary
 framework imports. The harness runs without API access.
@@ -223,15 +301,43 @@ Input code is read-only. Numeric constants are scanned from files up to 1 MB, wi
 
 ## What the planner chooses
 
-The default TPE sampler handles mixed or stepped spaces using density estimates.
-For a smooth, purely numeric space with up to ten dimensions, Bayesmith recommends
-Optuna GPSampler with its native Matérn 5/2 ARD kernel and log expected improvement.
-Install `.[gp]` for that path or pass `--use-catalog-fallback` to the generated runner
-to use TPE. The cutoff and startup count are heuristics. Bayesmith cannot guarantee
-the fewest trials or identify the best kernel without experimental evidence.
-The budget counts proposals including rejected configurations. Only one scalar
-objective and sequential trials are supported. A brief without parameters produces
-a draft with open questions.
+A brief or model response can specify a `strategy`. Explicit YAML fields
+take precedence over model suggestions. Use `--backend` to require a particular
+backend. Bayesmith rejects incompatible choices before writing a bundle.
+Check `PLAN.md` for the selected method, rationale, evidence and fallback,
+and `config.yaml` for the actual settings. Use `bayesmith inspect-backends`
+to see which optional libraries are available.
+
+| Backend | Search space | Surrogate and acquisition | Install extra |
+|---|---|---|---|
+| `optuna` | Mixed, discrete or numeric, one or two objectives | Multivariate TPE, no separate GP kernel | `optuna` |
+| `optuna` | Numeric, one objective | GPSampler with Matérn 5/2 ARD and logEI | `gp` |
+| `sklearn` | 1–15 numeric dimensions, one objective | GaussianProcessRegressor with learned white noise and UCB | `sklearn` |
+| `botorch` | 1–15 numeric dimensions, one objective | SingleTaskGP with qLogEI or noisy qLogNEI | `botorch` |
+| `botorch` | 1–15 numeric dimensions, two objectives | Independent GPs with qLogNEHVI or explicit qNEHVI | `botorch` |
+
+The last three rows accept `matern52`, `matern32` or `rbf` kernels.
+For example, a noisy single-objective brief can include this YAML field.
+
+```yaml
+strategy: {backend: botorch, surrogate: gp, kernel: matern32, acquisition: qLogNEI, startup_trials: 4}
+```
+
+Without a strategy, smooth numeric scalar problems up to ten dimensions
+prefer Optuna GP. Two numeric objectives up to 15 dimensions prefer BoTorch.
+Other profiles use Optuna TPE. SMAC3 is inspection-only. All runners use
+Optuna for storage and evaluate one candidate at a time. A fresh study can
+select TPE with `--use-catalog-fallback`. A study cannot change samplers on resume.
+
+For two competing metrics the default BoTorch choice is qLogNEHVI for
+numerical stability. Hypervolume acquisitions do not apply to a scalar
+objective. The GP engines rank a bounded pool of feasible candidates.
+The selections and budgets are heuristics. They do not certify the best
+kernel, fewest trials or an improvement. See the [BoTorch acquisition
+reference](https://botorch.readthedocs.io/en/stable/acquisition.html),
+[scikit-learn GP guide](https://scikit-learn.org/stable/modules/gaussian_process.html)
+and [design notes](docs/DESIGN.md).
+A brief without parameters produces a draft on the default offline path.
 
 The method catalog distinguishes `established`, `heuristic`, and `hypothesis`; `bayesmith rules lint` checks reference and rationale integrity. Read [docs/DESIGN.md](docs/DESIGN.md) and [ADR 0001](docs/adr/0001-backend-selection-and-tier-policy.md) for implementation boundaries.
 
@@ -240,7 +346,7 @@ The method catalog distinguishes `established`, `heuristic`, and `hypothesis`; `
 `PLAN.md`, `provenance.json`, and `config.yaml` make recommendations and assumptions reviewable. The runner
 checks analytical constraints before any build, including the baseline. It records
 failures and excludes imputed results from comparisons. Real benchmarks supply the
-scalar and correctness check. See the generated README for argument placeholders,
+measurements and correctness check. See the generated README for argument placeholders,
 parameter mappings, caching, and how to increase the budget with `--resume`.
 Run only trusted bundles and commands inside an isolated workspace. Subprocesses
 inherit your permissions. The timeout and job settings do not provide sandboxing.
@@ -251,6 +357,7 @@ winner. Paired verification and automated discovery are on the [roadmap](ROADMAP
 
 ## Examples
 
+- `examples/pareto/` supplies a two-objective zlib benchmark and offline proposal.
 - `examples/sktime_airline/` tunes a seasonal forecast and checks a held-out year.
 
 - `examples/prose/` contains a worker-pool brief and illustrative offline JSON response.

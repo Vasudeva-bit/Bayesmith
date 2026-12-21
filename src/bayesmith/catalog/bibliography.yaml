@@ -67,3 +67,19 @@ references:
     title: Optuna GPSampler (see also installed Optuna 5.0.0 docstring)
     url: https://optuna.readthedocs.io/en/stable/reference/samplers/generated/optuna.samplers.GPSampler.html
     kind: primary
+  botorch_acquisition:
+    title: BoTorch acquisition functions
+    url: https://botorch.readthedocs.io/en/stable/acquisition.html
+    kind: primary
+  botorch_models:
+    title: BoTorch Gaussian process models
+    url: https://botorch.readthedocs.io/en/stable/models.html
+    kind: primary
+  sklearn_gp:
+    title: scikit-learn Gaussian process regression and kernels
+    url: https://scikit-learn.org/stable/modules/gaussian_process.html
+    kind: primary
+  gp_ucb:
+    title: Gaussian Process Optimization in the Bandit Setting
+    url: https://arxiv.org/abs/0912.3995
+    kind: primary

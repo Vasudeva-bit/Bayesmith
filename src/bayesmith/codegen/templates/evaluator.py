@@ -93,11 +93,17 @@ def main() -> int:
         "error_message": "",
     }
 
+    names = [obj["name"] for obj in cfg["profile"]["objectives"]]
+    multi = len(names) == 2
     if trial.get("synthetic"):
         from synthetic_objective import evaluate
 
         st, obj, err = evaluate(trial["params"], trial.get("seed", 0), cfg.get("profile", {}))
         result.update(status=st, objective=obj, error_message=err)
+        if multi and st == "OK" and obj is not None:
+            result.update(
+                objective=None, objectives={names[0]: obj, names[1]: (100 - obj) ** 2 / 100}
+            )
         print(json.dumps(result, sort_keys=True))
         return 0
 
@@ -113,7 +119,8 @@ def main() -> int:
 
     cwd = ev.get("cwd", ".")
     env = os.environ.copy()
-    env.pop("BAYESMITH_API_KEY", None)
+    for key in ("BAYESMITH_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        env.pop(key, None)
     env.update({str(k): str(v) for k, v in ev.get("runtime_env", {}).items()})
     params = trial["params"]
     for name, variable in ev.get("parameter_env", {}).items():
@@ -177,7 +184,8 @@ def main() -> int:
             finally:
                 temporary.unlink(missing_ok=True)
 
-    scores = []
+    scores: list[float] = []
+    vectors: dict[str, list[float]] = {n: [] for n in names}
     for i in range(warmup + repeats):
         ret, stdout, stderr, elapsed = run(ev["command"], artifact)
         result["benchmark_seconds"] += elapsed
@@ -217,13 +225,39 @@ def main() -> int:
                     raise TypeError
                 json.dumps(metrics, allow_nan=False)
                 result["metrics"].update(metrics)
+                if multi:
+                    values = data.get("objectives")
+                    if (
+                        data.get("objective") is not None
+                        or not isinstance(values, dict)
+                        or set(values) != set(names)
+                        or not all(
+                            type(v) in (float, int) and math.isfinite(v) for v in values.values()
+                        )
+                    ):
+                        raise ValueError
+                    if i >= warmup:
+                        for n in names:
+                            vectors[n].append(float(values[n]))
+                    continue
                 data = data.get("objective")
+            if multi:
+                raise ValueError
             if type(data) not in (float, int) or not math.isfinite(data):
                 raise ValueError
         except (TypeError, ValueError, IndexError, OverflowError):
-            return finish("CORRECTNESS_FAIL", "Expected finite objective on last line")
+            return finish(
+                "CORRECTNESS_FAIL",
+                f"Expected finite objectives for {names}"
+                if multi
+                else "Expected finite objective on last line",
+            )
         if i >= warmup:
             scores.append(float(data))
+    if multi:
+        result["objectives"] = {name: statistics.median(vector) for name, vector in vectors.items()}
+        result["objective_std"] = None
+        return finish("OK")
     result["objective"] = statistics.median(scores)
     result["objective_std"] = statistics.stdev(scores) if len(scores) > 1 else 0.0
     return finish("OK")

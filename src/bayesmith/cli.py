@@ -23,6 +23,7 @@ from bayesmith.ingest.brief_parser import parse_brief
 from bayesmith.ingest.code_scanner import scan_code
 from bayesmith.planner.language import characterize, prompt
 from bayesmith.planner.rule_engine import lint_catalog, plan
+from bayesmith.planner.strategy import resolve_strategy
 from bayesmith.schemas.profile import constraints_pass
 
 app = typer.Typer(help="Generate auditable Bayesian optimization harnesses.", no_args_is_help=True)
@@ -35,7 +36,13 @@ console = Console()
 
 @app.command("generate")
 def generate_command(
-    brief: Path = typer.Option(..., "--brief", exists=True, readable=True),
+    brief: Path | None = typer.Option(None, "--brief", exists=True, readable=True, dir_okay=False),
+    text: str | None = typer.Option(
+        None, "--prompt", help="Inline engineering brief, or - to read stdin."
+    ),
+    provider: str | None = typer.Option(
+        None, "--provider", help="gemini or openai-compatible. Enables model planning."
+    ),
     out: Path = typer.Option(..., "--out"),
     benchmark: Path | None = typer.Option(
         None,
@@ -49,11 +56,22 @@ def generate_command(
     notes: Path | None = typer.Option(None, "--notes", exists=True, readable=True),
     env: Path | None = typer.Option(None, "--env", exists=True, readable=True),
     backend: str = typer.Option("auto", "--backend"),
-    planner: str = typer.Option("rule-only", "--planner"),
+    planner: str | None = typer.Option(None, "--planner"),
     llm_json: Path | None = typer.Option(None, "--llm-json", exists=True, dir_okay=False),
     model: str | None = typer.Option(None, "--model"),
     endpoint: str | None = typer.Option(None, "--endpoint", help="Full chat completions URL"),
-    research: bool = typer.Option(False, "--research"),
+    research: bool = typer.Option(
+        False,
+        "--research",
+        help="Allow Gemini Google Search for this request only. May incur charges.",
+    ),
+    max_trials: int | None = typer.Option(
+        None,
+        "--max-trials",
+        min=1,
+        max=10000,
+        help="Cap the proposed study budget during generation.",
+    ),
     local_only: bool = typer.Option(False, "--local-only"),
     interactive: bool = typer.Option(
         False,
@@ -63,31 +81,53 @@ def generate_command(
     ),
 ) -> None:
     """Generate PLAN.md, provenance, config, and a standalone harness."""
-    if backend not in {"auto", "optuna", "botorch", "smac3"}:
-        raise typer.BadParameter("choose auto, optuna, botorch, or smac3")
-    if planner not in ("rule-only", "llm") or (
-        planner == "rule-only" and (llm_json or model or endpoint)
-    ):
-        raise typer.BadParameter("choose --planner rule-only or --planner llm for model options")
-    if llm_json and (model or endpoint):
-        raise typer.BadParameter("Use either --llm-json or the API options.")
+    if (brief is None) == (text is None):
+        raise typer.BadParameter("Supply exactly one of --brief or --prompt")
+    if text == "-":
+        text = typer.prompt("Describe the tuning scope") if sys.stdin.isatty() else sys.stdin.read()
+    if text is not None and not text.strip():
+        raise typer.BadParameter("The prompt is empty")
+    if backend not in {"auto", "optuna", "botorch", "sklearn"}:
+        raise typer.BadParameter("choose auto, optuna, botorch, or sklearn")
+    planner = planner or ("llm" if provider or llm_json else "rule-only")
+    if planner not in ("rule-only", "llm"):
+        raise typer.BadParameter("choose --planner rule-only or --planner llm")
+    if planner == "rule-only" and (provider or llm_json or model or endpoint or research):
+        raise typer.BadParameter("choose --provider gemini or --planner llm for model options")
+    if llm_json and (model or endpoint or provider or research):
+        raise typer.BadParameter("Use either --llm-json or live API options.")
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise typer.BadParameter("Choose an empty output directory.")
-    if research:
-        raise typer.BadParameter("online research is not available in v1")
     proposal = metadata = None
+    source = brief or Path("prompt.md")
     try:
         if planner == "llm":
-            proposal, metadata = characterize(brief, notes, llm_json, model, endpoint, local_only)
+            proposal, metadata = characterize(
+                text if text is not None else source,
+                notes,
+                llm_json,
+                model,
+                endpoint,
+                local_only,
+                provider=provider or "openai-compatible",
+                research=research,
+                backend=backend,
+            )
         profile, _ = parse_brief(
-            brief,
+            source,
             [str(p) for p in code],
             notes.read_text() if notes else None,
             str(env) if env else None,
             proposal,
+            inline_text=text,
         )
     except (ValueError, OSError, yaml.YAMLError) as exc:
         raise typer.BadParameter(str(exc)) from None
+    if max_trials is not None and max_trials < profile.budget_trials:
+        profile.budget_trials = max_trials
+        profile.assumptions_made.append(f"Engineer capped the search at {max_trials} proposals.")
+        if profile.strategy and (profile.strategy.startup_trials or 0) > max_trials:
+            profile.strategy.startup_trials = None
     if interactive and profile.open_questions:
         console.print("[bold cyan]Interactive Clarification Mode[/bold cyan]")
         answered = []
@@ -102,7 +142,8 @@ def generate_command(
             profile.open_questions.remove(q)
 
     inputs = (
-        [str(brief), *map(str, code)]
+        ([str(brief)] if brief else [])
+        + list(map(str, code))
         + ([str(notes)] if notes else [])
         + ([str(env)] if env else [])
     )
@@ -110,7 +151,15 @@ def generate_command(
         inputs.append(str(llm_json))
     try:
         path = generate(
-            profile, str(brief), str(out), backend, inputs, planner, metadata, benchmark
+            profile,
+            str(source),
+            str(out),
+            backend,
+            inputs,
+            planner,
+            metadata,
+            benchmark,
+            inline_text=text,
         )
     except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from None
@@ -118,8 +167,13 @@ def generate_command(
     console.print(
         f"Profile: {len(profile.parameters)} parameters; assumptions/open questions: {len(profile.assumptions_made) + len(profile.open_questions)}"
     )
+    config = yaml.safe_load((path / "config.yaml").read_text())
+    design = config["strategy"]
+    typer.echo(
+        f"Review PLAN.md before execution. Backend {config['backend']}, sampler {config['sampler']}, acquisition {design['acquisition']}, budget {config['budget_trials']}."
+    )
     if not profile.parameters:
-        typer.echo("Draft only. Provide parameters in YAML or use --planner llm.")
+        typer.echo("Draft only. Provide parameters in YAML or use --provider gemini.")
 
 
 @app.command("prompt")
@@ -147,6 +201,7 @@ def validate_brief(
             env_path=str(env) if env else None,
             scanned_constants=constants,
         )
+        strategy = resolve_strategy(profile)
     except (ValueError, OSError, yaml.YAMLError) as exc:
         raise typer.BadParameter(str(exc)) from None
     info = {
@@ -157,7 +212,8 @@ def validate_brief(
         )
         if profile.parameters
         else None,
-        "proposed_rules": plan(profile, "optuna"),
+        "strategy": strategy.model_dump(exclude_none=True),
+        "proposed_rules": plan(profile, strategy.backend),
     }
     if as_json:
         typer.echo(json.dumps(info))
@@ -168,7 +224,9 @@ def validate_brief(
 @app.command("inspect-backends")
 def inspect_backends() -> None:
     typer.echo(
-        json.dumps({k: inspect_backend(k) for k in ("optuna", "botorch", "smac3")}, indent=2)
+        json.dumps(
+            {k: inspect_backend(k) for k in ("optuna", "botorch", "sklearn", "smac3")}, indent=2
+        )
     )
 
 

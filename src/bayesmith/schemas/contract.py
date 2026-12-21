@@ -41,6 +41,7 @@ class TrialResult(StrictModel):
     params: dict[str, Any]
     status: TrialStatus
     objective: float | None = None
+    objectives: dict[str, float] | None = None
     objective_std: float | None = None
     metrics: dict[str, Any] = Field(default_factory=dict)
     build_seconds: float = 0.0
@@ -55,7 +56,9 @@ class TrialRecord(TrialResult):
     proposal_source: str
     mode: Literal["real", "synthetic"]
     study_hash: str
-    direction: Literal["maximize", "minimize"]
+    direction: Literal["maximize", "minimize", "multi"]
+    objective_names: list[str] | None = None
+    directions: list[Literal["maximize", "minimize"]] | None = None
     sampler: str
     imputed: bool = False
     imputed_objective: float | None = None

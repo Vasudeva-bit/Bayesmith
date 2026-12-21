@@ -1,0 +1,16 @@
+{
+  "parameters": [{"name": "level", "type": "integer", "bounds": [1, 9], "baseline": 6}],
+  "objectives": [
+    {"name": "bytes", "direction": "minimize"},
+    {"name": "time_ns", "direction": "minimize"}
+  ],
+  "validity_oracle": "Require lossless decompression.",
+  "landscape": "high_noise",
+  "budget_trials": 7,
+  "strategy": {
+    "backend": "botorch", "surrogate": "gp", "kernel": "matern32",
+    "acquisition": "qLogNEHVI", "startup_trials": 3,
+    "rationale": "Compression level is ordered. A rough GP allows jumps. Timing is noisy and the two costs can conflict, so compare noisy improvements in dominated area."
+  },
+  "assumptions_made": ["The fixed sample represents the intended data. Check other inputs before deployment."]
+}

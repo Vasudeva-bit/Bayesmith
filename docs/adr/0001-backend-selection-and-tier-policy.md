@@ -1,6 +1,6 @@
 # ADR 0001: Optuna-first backend and catalog-first policy
 
-**Status:** Accepted for v1
+Accepted for 1.0. The backend restrictions were superseded by the [1.1 design](../DESIGN.md). The catalog policy remains in effect.
 
 ## Decision
 

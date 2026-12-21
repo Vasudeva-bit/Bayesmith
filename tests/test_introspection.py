@@ -32,11 +32,10 @@ def test_choose_backend_selection() -> None:
     selected, results = choose_backend("optuna")
     assert selected == "optuna"
 
-    # Unimplemented backend returns optuna with fallback note
+    # A BoTorch bundle can be generated before installing the runtime extra.
     selected, results = choose_backend("botorch")
-    assert selected == "optuna"
-    assert "requested_backend_note" in results
-    assert results["requested_backend_note"]["requested"] == "botorch"
+    assert selected == "botorch"
+    assert "botorch" in results
 
 
 def test_verify_component_real_class_passes() -> None:

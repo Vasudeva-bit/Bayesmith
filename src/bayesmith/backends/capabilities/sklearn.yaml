@@ -1,0 +1,16 @@
+backend: sklearn
+capability_matrix_version: "1.1"
+capabilities:
+  continuous: true
+  stepped_integer: adapter_filtering
+  categorical: false
+  conditional: false
+  pre_eval_nonlinear_constraints: adapter_filtering
+  multi_objective: false
+  multi_fidelity: false
+  batch: false
+  ask_and_tell: true
+  storage_resume: optuna
+  custom_kernel: true
+  custom_acquisition: false
+v1_status: Numeric scalar GP with upper confidence bound on a feasible Sobol pool.

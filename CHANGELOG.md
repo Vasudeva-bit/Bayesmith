@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.0
+
+- Generate from an inline prompt or a brief with reviewed Gemini requests,
+  opt-in Google Search, offline JSON or an OpenAI-compatible endpoint.
+- Validate proposed strategies and cap the initial budget with `--max-trials`.
+- Add BoTorch and scikit-learn GP candidate selection with explicit kernels
+  and acquisitions. Optuna continues to provide persistent study storage.
+- Support two named objectives, vector measurements, checked resumes and
+  Pareto reports. Try the bundled zlib benchmark without an API key.
+- Existing bundles retain their original runtime. Generate a fresh directory
+  to use the new features.
+
 ## 1.0.0
 
 - Run the real forecasting example with `bayesmith demo sktime` from a wheel

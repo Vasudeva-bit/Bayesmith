@@ -31,6 +31,83 @@ def _bootstrap_ci(
     return means[lo_idx], means[hi_idx]
 
 
+def report_pareto(
+    rows: list[dict[str, Any]], objectives: list[dict[str, Any]], counts: dict[str, int], mode: str
+) -> None:
+    """Sort the two costs and keep all tied nondominated observations."""
+    names = [o["name"] for o in objectives]
+    directions = [o["direction"] for o in objectives]
+    valid = []
+    for row in rows:
+        if (
+            row["direction"] != "multi"
+            or row.get("objective_names") != names
+            or row.get("directions") != directions
+        ):
+            raise SystemExit("Objectives changed since study")
+        if row["status"] != "OK" or row.get("imputed"):
+            continue
+        values = row.get("objectives")
+        if (
+            not isinstance(values, dict)
+            or set(values) != set(names)
+            or not all(type(v) in (float, int) and math.isfinite(v) for v in values.values())
+        ):
+            raise SystemExit(f"Corrupt objectives for trial {row['trial_id']}")
+        valid.append({key: row[key] for key in ("trial_id", "params", "objectives")})
+
+    def costs(entry: dict[str, Any]) -> tuple[float, ...]:
+        return tuple(
+            entry["objectives"][name] * (1 if direction == "minimize" else -1)
+            for name, direction in zip(names, directions, strict=True)
+        )
+
+    front = []
+    previous = None
+    best_second = math.inf
+    for entry in sorted(valid, key=costs):
+        pair = costs(entry)
+        if pair[1] < best_second or pair == previous:
+            front.append(entry)
+            best_second = pair[1]
+            previous = pair
+    baseline = next((r for r in valid if r["trial_id"] == 0), None)
+    outcome = (
+        "OBSERVED_PARETO_FRONT" if baseline and len(valid) > 1 else "INSUFFICIENT_VALID_TRIALS"
+    )
+    result = {
+        "mode": mode,
+        "outcome": outcome,
+        "objectives": objectives,
+        "baseline": baseline,
+        "best": None,
+        "pareto_front": front,
+        "n_trials": len(rows),
+        "status_counts": counts,
+    }
+    report = [
+        f"# Observed Pareto front ({mode})",
+        "",
+        outcome,
+        "",
+        "These are observed tradeoffs. Repeat measurements independently before selecting a configuration.",
+        "Synthetic objectives are illustrative only." if mode == "synthetic" else "",
+        "",
+        f"Baseline: {json.dumps(baseline)}",
+        "",
+        f"| Trial | Parameters | {names[0]} ({directions[0]}) | {names[1]} ({directions[1]}) |",
+        "|---|---|---|---|",
+    ]
+    for row in front:
+        vals = row["objectives"]
+        report.append(
+            f"| {row['trial_id']} | {json.dumps(row['params'])} | {vals[names[0]]:.6g} | {vals[names[1]]:.6g} |"
+        )
+    Path("VERIFICATION_REPORT.md").write_text("\n".join(report) + "\n")
+    Path("results.json").write_text(json.dumps(result, allow_nan=False, indent=2) + "\n")
+    print(outcome)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Verify study trials and generate statistical report."
@@ -81,6 +158,9 @@ def main() -> None:
     cfg = yaml.safe_load(Path("config.yaml").read_text(encoding="utf-8"))
     profile = cfg.get("profile", {})
     objectives = profile.get("objectives", [{}])
+    if len(objectives) == 2:
+        report_pareto(rows, objectives, status_counts, args.mode)
+        return
     direction = objectives[0].get("direction", "maximize") if objectives else "maximize"
     maximize = direction == "maximize"
 

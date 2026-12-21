@@ -16,3 +16,10 @@ network or environment.
 Offline planning is the default. Review the endpoint and payload before approving
 any model request. Inspect the brief, notes, provenance and reports before
 sharing a bundle. They can contain sensitive information.
+
+Gemini uses `GEMINI_API_KEY`. The OpenAI-compatible client uses
+`BAYESMITH_API_KEY`. Do not paste keys into a prompt. Use `--prompt -` at a
+terminal or a private brief file to avoid storing the prompt in shell history.
+Enabling `--research` allows provider-generated searches outside the original
+model request. Never enable it for confidential details. Web sources and
+model-written rationale require review. No model can add an executable method.

@@ -132,9 +132,23 @@ class HardwareContext(StrictModel):
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
+class Strategy(StrictModel):
+    """Only choices with a local implementation can enter a generated study."""
+
+    backend: Literal["optuna", "botorch", "sklearn"]
+    surrogate: Literal["tpe", "gp"] | None = None
+    kernel: Literal["matern52", "matern32", "rbf"] | None = None
+    acquisition: (
+        Literal["tpe", "logEI", "qLogEI", "qLogNEI", "qNEHVI", "qLogNEHVI", "UCB"] | None
+    ) = None
+    startup_trials: int | None = Field(default=None, ge=2, le=100)
+    rationale: str = Field(default="", max_length=1500)
+
+
 class ProblemProfile(StrictModel):
     schema_version: Literal["1.0"] = "1.0"
     problem: str = Field(min_length=1)
+    strategy: Strategy | None = None
     parameters: list[Parameter] = Field(default_factory=list)
     pre_eval_constraints: list[Constraint] = Field(default_factory=list)
     objectives: list[Objective] = Field(default_factory=lambda: [Objective()])
@@ -160,8 +174,12 @@ class ProblemProfile(StrictModel):
     def validate_constraints(self) -> ProblemProfile:
         if len({p.name for p in self.parameters}) != len(self.parameters):
             raise ValueError("duplicate parameter name")
-        if len(self.objectives) != 1 or self.parallelism != 1 or self.batch_size != 1:
-            raise ValueError("v1 supports one scalar objective and sequential trials")
+        if not 1 <= len(self.objectives) <= 2 or self.parallelism != 1 or self.batch_size != 1:
+            raise ValueError("Use one or two objectives and sequential trials")
+        if len({o.name for o in self.objectives}) != len(self.objectives) or any(
+            not o.name.strip() for o in self.objectives
+        ):
+            raise ValueError("Objectives must have distinct nonempty names")
         namespace = build_constraint_namespace(
             self,
             {p.name: p.initial() for p in self.parameters},

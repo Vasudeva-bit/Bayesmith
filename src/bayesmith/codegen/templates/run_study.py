@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import math
 import os
@@ -179,7 +180,18 @@ def check_evaluator(ev: Record, baseline: Record) -> None:
         raise SystemExit("evaluator.build_inputs must be a list of paths")
 
 
-def matches_trial(trial: optuna.trial.FrozenTrial, row: Record) -> bool:
+def vector(row: Record, names: list[str]) -> list[float] | None:
+    values = row.get("objectives")
+    if (
+        not isinstance(values, dict)
+        or set(values) != set(names)
+        or not all(type(v) in (float, int) and math.isfinite(v) for v in values.values())
+    ):
+        return None
+    return [values[n] for n in names]
+
+
+def matches_trial(trial: optuna.trial.FrozenTrial, row: Record, names: list[str]) -> bool:
     """Compare the stored optimizer value against the correct log field."""
     if trial.number != row.get("trial_id") or trial.params != row.get("params"):
         return False
@@ -188,6 +200,14 @@ def matches_trial(trial: optuna.trial.FrozenTrial, row: Record) -> bool:
     imputed = row.get("imputed", False)
     if not isinstance(row.get("status"), str) or type(imputed) is not bool:
         return False
+    if len(names) > 1:
+        if imputed or penalty is not None or observed is not None:
+            return False
+        if row["status"] == "OK":
+            return trial.state == optuna.trial.TrialState.COMPLETE and trial.values == vector(
+                row, names
+            )
+        return trial.state == optuna.trial.TrialState.FAIL and row.get("objectives") is None
     if row["status"] == "OK":
         if imputed or penalty is not None:
             return False
@@ -310,6 +330,57 @@ def run_study(cfg: Record) -> None:
     identity = {k: v for k, v in cfg.items() if k != "budget_trials"}
     identity.update(mode=args.mode, sampler=sampler_name, optuna=optuna.__version__)
     modules = ["run_study.py", "expressions.py", "failures.py", "evaluator.py"]
+    bo = sampler_name in ("BoTorch", "SklearnGP")
+    design = cfg.get("strategy", {})
+    if not fallback:
+        backend = {"SklearnGP": "sklearn", "BoTorch": "botorch"}.get(sampler_name, "optuna")
+        if backend != cfg["backend"] or design.get("backend") != backend:
+            raise SystemExit("Backend, sampler and strategy disagree. Regenerate the study.")
+        if bo:
+            multi_gp = len(profile["objectives"]) == 2
+            allowed = {"qNEHVI", "qLogNEHVI"} if multi_gp else {"qLogEI", "qLogNEI"}
+            if backend == "sklearn":
+                allowed = set() if multi_gp else {"UCB"}
+            if (
+                design.get("acquisition") not in allowed
+                or design.get("surrogate") != "gp"
+                or design.get("kernel") not in ("rbf", "matern32", "matern52")
+                or not 1 <= len(profile["parameters"]) <= 15
+                or any(
+                    p["type"] not in ("integer", "stepped_integer", "continuous")
+                    for p in profile["parameters"]
+                )
+            ):
+                raise SystemExit("Incompatible GP strategy or search space. Regenerate the study.")
+        elif sampler_name == "GPSampler" and (
+            design.get("kernel") != "matern52"
+            or design.get("acquisition") != "logEI"
+            or design.get("surrogate") != "gp"
+        ):
+            raise SystemExit("Incompatible Optuna GP strategy.")
+        elif sampler_name == "TPESampler" and (
+            design.get("kernel")
+            or design.get("acquisition") != "tpe"
+            or design.get("surrogate") != "tpe"
+        ):
+            raise SystemExit("Incompatible TPE strategy.")
+    if bo:
+        try:
+            if TYPE_CHECKING:
+                from bayesmith.codegen.templates.gp_engine import propose
+            else:
+                from gp_engine import propose
+            packages = (
+                ("botorch", "torch", "gpytorch", "scipy")
+                if sampler_name == "BoTorch"
+                else ("scikit-learn", "scipy")
+            )
+            identity["gp_versions"] = {k: importlib.metadata.version(k) for k in packages}
+        except (ImportError, importlib.metadata.PackageNotFoundError):
+            raise SystemExit(
+                "Install the GP dependencies in README.md or pass --use-catalog-fallback for TPE."
+            ) from None
+        modules.append("gp_engine.py")
     if args.mode == "synthetic":
         modules.append("synthetic_objective.py")
     identity["runner_hashes"] = {
@@ -330,7 +401,10 @@ def run_study(cfg: Record) -> None:
         raise SystemExit("Study mode, inputs or configuration changed. Use a fresh bundle.")
     sampler: optuna.samplers.BaseSampler
     kwargs: Record = {"seed": cfg["seed"] + len(rows), "n_startup_trials": cfg["n_startup_trials"]}
-    if sampler_name == "GPSampler":
+    if bo:
+        # Every trial is fixed with enqueue_trial. Optuna manages storage and retries.
+        sampler = optuna.samplers.RandomSampler(seed=cfg["seed"])
+    elif sampler_name == "GPSampler":
         try:
             import scipy  # noqa: F401
             import torch
@@ -342,9 +416,18 @@ def run_study(cfg: Record) -> None:
         sampler = optuna.samplers.TPESampler(multivariate=True, **kwargs)
     else:
         raise SystemExit("Unknown sampler")
-    direction = profile["objectives"][0]["direction"]
+    names = [o["name"] for o in profile["objectives"]]
+    directions = [o["direction"] for o in profile["objectives"]]
+    multi = len(names) > 1
+    direction = "multi" if multi else directions[0]
+    if (
+        len(names) not in (1, 2)
+        or len(set(names)) != len(names)
+        or (multi and sampler_name == "GPSampler")
+    ):
+        raise SystemExit("Invalid objective configuration")
     study = optuna.create_study(
-        direction=direction,
+        directions=directions,
         sampler=sampler,
         storage="sqlite:///study.db",
         study_name="bayesmith",
@@ -365,10 +448,11 @@ def run_study(cfg: Record) -> None:
         pending = history[-1]
         history = history[:-1]
     if len(history) != len(rows) or any(
-        not matches_trial(trial, row)
+        not matches_trial(trial, row, names)
         or row.get("mode") != args.mode
         or row.get("direction") != direction
         or row.get("sampler") != sampler_name
+        or (multi and (row.get("objective_names") != names or row.get("directions") != directions))
         for trial, row in zip(history, rows, strict=True)
     ):
         raise SystemExit(
@@ -382,7 +466,7 @@ def run_study(cfg: Record) -> None:
             Path(stale).unlink(missing_ok=True)
     if not rows and pending is None:
         study.enqueue_trial(baseline)
-    good = [r["objective"] for r in rows if r["status"] == "OK"]
+    good = [r["objective"] for r in rows if r["status"] == "OK" and not multi]
     seen = {tuple(sorted(r["params"].items())) for r in rows}
     existing = len(rows)
     skipped = {"CONSTRAINT_VIOLATION", "DUPLICATE"}
@@ -391,7 +475,20 @@ def run_study(cfg: Record) -> None:
         if time.monotonic() >= deadline:
             break
         source = "baseline" if number == 0 else sampler_name
-        if pending is None and rows and rows[-1]["status"] in skipped:
+        if bo and pending is None and rows:
+            try:
+                candidate, source = propose(cfg, rows, lambda x: valid(x, constraints, env))
+            except (RuntimeError, ValueError, KeyError, ImportError) as exc:
+                raise SystemExit(
+                    f"GP proposal failed: {exc}. Review the strategy or start a fresh TPE study."
+                ) from None
+            if candidate is None:
+                print("No new feasible point in the bounded Sobol pool.")
+                break
+            if time.monotonic() >= deadline:
+                break
+            study.enqueue_trial(candidate)
+        elif pending is None and rows and rows[-1]["status"] in skipped:
             point = exploration_point(profile, constraints, env, seen, cfg["seed"] + number)
             if point:
                 study.enqueue_trial(point)
@@ -436,7 +533,18 @@ def run_study(cfg: Record) -> None:
             sampler=sampler_name,
         )
         value = record.get("objective")
-        if (
+        if multi:
+            record["objective_names"] = names
+            record["directions"] = directions
+            values = vector(record, names)
+            if record["status"] == "OK" and values is not None and value is None:
+                study.tell(number, values)
+            else:
+                if record["status"] == "OK":
+                    record["status"] = "CORRECTNESS_FAIL"
+                record.update(objective=None, objectives=None, imputed=False)
+                study.tell(number, state=optuna.trial.TrialState.FAIL)
+        elif (
             record["status"] == "OK"
             and isinstance(value, (float, int))
             and not isinstance(value, bool)
@@ -448,24 +556,31 @@ def run_study(cfg: Record) -> None:
             if record["status"] == "OK":
                 record["status"] = "CORRECTNESS_FAIL"
             record.update(objective=None, imputed=False)
-            if not good or record["status"] in skipped:
+            if bo or not good or record["status"] in skipped:
                 study.tell(number, state=optuna.trial.TrialState.FAIL)
             else:
-                penalty, _ = impute_failure(good, direction, cfg["imputation_margin_fraction"])
+                penalty, _ = impute_failure(
+                    good,
+                    "maximize" if direction == "maximize" else "minimize",
+                    cfg["imputation_margin_fraction"],
+                )
                 study.tell(number, penalty)
                 record.update(imputed=True, imputed_objective=penalty)
         with log.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
         rows.append(record)
     print(f"Completed {len(rows) - existing} trials; records: {log}")
-    print(f"{len(good)} valid of {len(rows)} total proposals.")
+    count = sum(row["status"] == "OK" for row in rows)
+    print(f"{count} valid of {len(rows)} total proposals.")
+    if multi and count:
+        print("Run verify.py for the observed Pareto front.")
     if good:
         winner = (max if direction == "maximize" else min)(
             (r for r in rows if r["status"] == "OK"), key=lambda r: r["objective"]
         )
         label = profile["objectives"][0]["name"] if args.mode == "real" else "synthetic score"
         print(f"Best observed {label}: {winner['objective']:.6g} at {winner['params']}")
-    if not good:
+    if not count:
         raise SystemExit("No successful evaluations. Inspect trials.jsonl.")
 
 
