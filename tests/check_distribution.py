@@ -17,6 +17,7 @@ required = {
     "py.typed",
     "cli.py",
     "planner/strategy.py",
+    "planner/providers.py",
     "ingest/project.py",
     "codegen/integration.py",
     "codegen/templates/build.py",

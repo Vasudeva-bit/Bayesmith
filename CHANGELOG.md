@@ -2,6 +2,9 @@
 
 ## 1.1.0
 
+- Generate plans and benchmarks through Gemini, OpenAI or Anthropic.
+  Enter a one-time key with `--ask-key`, or use `--provider auto` to select
+  a configured cloud provider. Review the destination before sending.
 - Replay a live Qwen-generated bz2 benchmark offline with
   `bayesmith example copy bz2_compression`. Save your own model replies
   with `--save-response`. Set `--model-timeout` for slower endpoints and

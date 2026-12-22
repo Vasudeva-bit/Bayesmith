@@ -119,7 +119,13 @@ def main() -> int:
 
     cwd = ev.get("cwd", ".")
     env = os.environ.copy()
-    for key in ("BAYESMITH_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+    for key in (
+        "BAYESMITH_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+    ):
         env.pop(key, None)
     if cfg.get("integration", {}).get("target") == "openblas":
         env.pop("OPENBLAS_CORETYPE", None)

@@ -17,8 +17,14 @@ Offline planning is the default. Review the endpoint and payload before approvin
 any model request. Inspect the brief, notes, provenance and reports before
 sharing a bundle. They can contain sensitive information.
 
-Gemini uses `GEMINI_API_KEY`. The OpenAI-compatible client uses
-`BAYESMITH_API_KEY`. Do not paste keys into a prompt. Use `--prompt -` at a
+Use `--ask-key` to enter a key at a hidden terminal prompt. Prefix detection
+is a local suggestion. Confirm the destination before approving a request.
+Do not put credentials in command arguments, briefs, notes or source excerpts.
+Gemini reads `GEMINI_API_KEY` with `GOOGLE_API_KEY` as a fallback. OpenAI
+and Anthropic use `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` respectively.
+Custom endpoints use `BAYESMITH_API_KEY` or a key entered with `--ask-key`.
+Only send a credential to a service you trust to receive it.
+Use `--prompt -` at a
 terminal or a private brief file to avoid storing the prompt in shell history.
 Enabling `--research` allows provider-generated searches outside the original
 model request. Never enable it for confidential details. Web sources and

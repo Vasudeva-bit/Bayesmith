@@ -27,6 +27,7 @@ from bayesmith.ingest.brief_parser import parse_brief
 from bayesmith.ingest.code_scanner import scan_code
 from bayesmith.ingest.project import context, environment
 from bayesmith.planner.language import characterize, prompt
+from bayesmith.planner.providers import KEY_NAMES
 from bayesmith.planner.rule_engine import lint_catalog, plan
 from bayesmith.planner.strategy import resolve_strategy
 from bayesmith.schemas.profile import constraints_pass
@@ -46,7 +47,14 @@ def generate_command(
         None, "--prompt", help="Inline engineering brief, or - to read stdin."
     ),
     provider: str | None = typer.Option(
-        None, "--provider", help="gemini or openai-compatible. Enables model planning."
+        None,
+        "--provider",
+        help="auto, gemini, openai, anthropic or openai-compatible. Enables model planning.",
+    ),
+    ask_key: bool = typer.Option(
+        False,
+        "--ask-key",
+        help="Enter a hidden API key for this request. Defaults to provider auto.",
     ),
     out: Path = typer.Option(..., "--out"),
     benchmark: Path | None = typer.Option(
@@ -139,17 +147,23 @@ def generate_command(
         raise typer.BadParameter("The prompt is empty")
     if backend not in {"auto", "optuna", "botorch", "sklearn"}:
         raise typer.BadParameter("choose auto, optuna, botorch, or sklearn")
+    if ask_key:
+        if local_only or llm_json:
+            raise typer.BadParameter("--ask-key requires a live model request")
+        provider = provider or "auto"
     planner = planner or ("llm" if provider or llm_json else "rule-only")
     if save_response and (planner != "llm" or llm_json or local_only):
         raise typer.BadParameter("--save-response requires a live model request")
     if response_format not in (None, "json", "schema"):
         raise typer.BadParameter("Use --response-format json or schema")
-    if response_format and (planner != "llm" or provider == "gemini" or llm_json or local_only):
+    if response_format and (
+        planner != "llm" or provider in ("gemini", "anthropic", "claude") or llm_json or local_only
+    ):
         raise typer.BadParameter("--response-format requires a live OpenAI-compatible request")
     if planner not in ("rule-only", "llm"):
         raise typer.BadParameter("choose --planner rule-only or --planner llm")
     if planner == "rule-only" and (provider or llm_json or model or endpoint or research):
-        raise typer.BadParameter("choose --provider gemini or --planner llm for model options")
+        raise typer.BadParameter("choose --provider or --planner llm for model options")
     if llm_json and (model or endpoint or provider or research):
         raise typer.BadParameter("Use either --llm-json or live API options.")
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -201,6 +215,7 @@ def generate_command(
                 endpoint,
                 local_only,
                 provider=provider or "openai-compatible",
+                ask_key=ask_key,
                 research=research,
                 timeout=model_timeout,
                 response_format=response_format,
@@ -404,11 +419,7 @@ def inspect_project(
 
 
 def _clean_env() -> dict[str, str]:
-    return {
-        k: v
-        for k, v in os.environ.items()
-        if k not in {"GEMINI_API_KEY", "GOOGLE_API_KEY", "BAYESMITH_API_KEY"}
-    }
+    return {k: v for k, v in os.environ.items() if k not in KEY_NAMES}
 
 
 def _execute(directory: Path, script: str, *args: str) -> None:
@@ -510,6 +521,7 @@ def check_harness(directory: Path = typer.Argument(..., exists=True, file_okay=F
         run = subprocess.run(
             [sys.executable, "run_study.py", "--mode", "synthetic"],
             cwd=smoke_dir,
+            env=_clean_env(),
             capture_output=True,
             text=True,
             timeout=90,
@@ -521,6 +533,7 @@ def check_harness(directory: Path = typer.Argument(..., exists=True, file_okay=F
         verify = subprocess.run(
             [sys.executable, "verify.py", "--mode", "synthetic"],
             cwd=smoke_dir,
+            env=_clean_env(),
             capture_output=True,
             text=True,
             timeout=30,
@@ -583,7 +596,7 @@ def demo(
     script = _examples_root() / "sktime_airline" / "run.sh"
     result = subprocess.run(
         [shell, str(script), str(out.resolve())],
-        env={**os.environ, "BAYESMITH_PYTHON": sys.executable},
+        env={**_clean_env(), "BAYESMITH_PYTHON": sys.executable},
         check=False,
     )
     if result.returncode:

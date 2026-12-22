@@ -116,6 +116,7 @@ def test_gemini_prompt_review_and_grounding(tmp_path, monkeypatch, search):
 
 def test_reject_unsafe_provider_options(tmp_path, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     with pytest.raises(ValueError, match="GEMINI_API_KEY"):
         characterize("demo", None, None, None, None, False, provider="gemini")
     with pytest.raises(ValueError, match="fixed Google"):

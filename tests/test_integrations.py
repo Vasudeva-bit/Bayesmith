@@ -48,6 +48,8 @@ def test_model_python_approval_and_real_workflow(tmp_path, monkeypatch):
     (project / "link.py").symlink_to(project / "library.py")
     marker = tmp_path / "ran"
     monkeypatch.setenv("GEMINI_API_KEY", "UNSHARED_CREDENTIAL")
+    monkeypatch.setenv("OPENAI_API_KEY", "OPENAI_PRIVATE")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "CLAUDE_PRIVATE")
     response = tmp_path / "response.json"
     proposal(
         response,
@@ -55,6 +57,8 @@ def test_model_python_approval_and_real_workflow(tmp_path, monkeypatch):
 import sys,json,os
 import library
 assert "GEMINI_API_KEY" not in os.environ
+assert "OPENAI_API_KEY" not in os.environ
+assert "ANTHROPIC_API_KEY" not in os.environ
 n=json.loads(sys.argv[1])["size"]
 Path({str(marker)!r}).touch()
 assert library.transform(n)==n**2

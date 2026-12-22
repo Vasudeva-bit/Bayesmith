@@ -244,6 +244,8 @@ def main() -> None:
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "BAYESMITH_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
         "OPENBLAS_CORETYPE",
         "MAKEFLAGS",
         "MAKEFILES",

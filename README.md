@@ -6,6 +6,7 @@ Bayesmith generates a plan with citations, an editable configuration, a resumabl
 Optuna study, an evaluator and a report script. You review and run them.
 
 [Generate a library benchmark](#generate-a-benchmark-for-your-library) ·
+[Choose an AI provider](#choose-an-ai-provider) ·
 [Plan from plain English](#plan-from-plain-english-with-gemini) ·
 [Try two objectives offline](#try-two-objectives-offline) ·
 [Compare backends](#what-the-planner-chooses)
@@ -164,7 +165,7 @@ JSON object output, add `--response-format json`. Use `--response-format schema`
 with servers that accept the Bayesmith JSON schema through chat completions.
 This is optional and support varies by provider.
 
-With either provider, `--save-response` saves the validated reply as
+With any live provider, `--save-response` saves the validated reply as
 `response.json` alongside the harness. Reuse it with `--llm-json` and
 `--local-only` to regenerate without another API request. This file may
 contain private input details or source code. Review it before sharing
@@ -351,6 +352,47 @@ This small single-precision C kernel is independent of OpenBLAS. The example’s
 historical PR table describes its authors’ setup. The fixtures, bounds, and panel
 limit are illustrative. Confirm precision, buffer limits, topology and correctness
 before adapting them to a library.
+
+## Choose an AI provider
+
+Install the `llm` extra for live requests. From the checkout, use
+`python -m pip install -e '.[llm,optuna]'`. To try a single request from
+a terminal, run this command and enter your API key at the hidden prompt.
+
+```sh
+bayesmith generate --ask-key --target model --max-trials 9 --save-response \
+  --prompt 'Tune Python bz2 compresslevel 1 through 9, baseline 1. Minimize compressed bytes on the sequence of bytes 0 through 255 repeated 4096 times. Require exact round-trip recovery.' \
+  --out outputs/my-compression-study
+```
+
+Bayesmith suggests a provider locally using recognizable key prefixes.
+For an ambiguous key it asks you to choose. Check the provider, model,
+destination and full payload before confirming. The key goes to just that
+endpoint. Bayesmith never probes services to identify a key. The default
+planner stays offline even if API keys are present.
+
+| Provider option | Environment variable | Default model |
+| --- | --- | --- |
+| `--provider gemini` | `GEMINI_API_KEY` or, if unset, `GOOGLE_API_KEY` | `gemini-3.1-flash-lite` |
+| `--provider openai` | `OPENAI_API_KEY` | `gpt-5-mini` |
+| `--provider anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-6` |
+
+Use `--provider auto` to select the one provider configured in your
+environment. If several are configured, select one explicitly. Add
+`--ask-key` to any of these options to enter a one-time key instead.
+`claude` and `chatgpt` are aliases for `anthropic` and `openai`. Use
+developer API credentials. [OpenAI API billing is separate from ChatGPT](https://help.openai.com/en/articles/9039756-managing-billing-for-chatgpt-and-the-api-platform).
+For other services that implement Chat Completions, supply
+`--provider openai-compatible --model MODEL_ID --endpoint FULL_URL`.
+That option uses only `BAYESMITH_API_KEY` or an explicitly entered key.
+
+Use `--model MODEL_ID` to select a model your account can access. Use
+`--backend` to choose the optimizer. The model proposes the search space,
+budget and strategy, and `--target model` also requests benchmark source.
+Review `PLAN.md`, `config.yaml`, source and build scripts before running.
+Model selection does not guarantee a correct workload or the fastest
+configuration. Verify measured results on your target hardware.
+Only Gemini supports Bayesmith's optional `--research` flag.
 
 ## Plan from plain English with Gemini
 

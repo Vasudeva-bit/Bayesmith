@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 import typer
 from pydantic import Field, ValidationError, model_validator
 
+from bayesmith.planner.providers import GEMINI_MODEL as GEMINI_MODEL
+from bayesmith.planner.providers import KEY_NAMES, connect
 from bayesmith.schemas.profile import (
     Constraint,
     FailureMode,
@@ -22,8 +24,6 @@ from bayesmith.schemas.profile import (
     Strategy,
     StrictModel,
 )
-
-GEMINI_MODEL = "gemini-3.1-flash-lite"
 
 
 class Proposal(StrictModel):
@@ -192,6 +192,7 @@ def characterize(
     local_only: bool,
     *,
     provider: str = "openai-compatible",
+    ask_key: bool = False,
     research: bool = False,
     timeout: int = 60,
     response_format: str | None = None,
@@ -201,40 +202,25 @@ def characterize(
     context: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     metadata: dict[str, Any] = {"source": "offline"}
-    gemini = provider == "gemini"
     schema = IntegrationProposal if target == "model" else Proposal
-    if provider not in ("gemini", "openai-compatible"):
-        raise ValueError("Unsupported model provider")
-    if research and (not gemini or response or local_only):
+    if research and (response or local_only or provider not in ("gemini", "auto")):
         raise ValueError("--research requires a live Gemini request with Google Search support")
+    if (response or local_only) and (ask_key or response_format):
+        raise ValueError("Key entry and response format require a live request")
     if response:
         raw = response.read_text()
     else:
         if local_only:
             raise ValueError("--local-only permits only offline JSON import")
-        if gemini:
-            model = model or GEMINI_MODEL
-            if endpoint or not re.fullmatch(r"gemini-[a-zA-Z0-9._-]+", model):
-                raise ValueError("Gemini requires a model ID and uses a fixed Google endpoint")
-            endpoint = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            )
-        if not model or not endpoint:
-            raise ValueError(
-                "provide --llm-json, --provider gemini, or both --model and --endpoint"
-            )
+        connection = connect(provider, model, endpoint, ask_key)
+        provider, model, endpoint = connection.provider, connection.model, connection.endpoint
+        key = connection.key
+        gemini = provider == "gemini"
+        if research and not gemini:
+            raise ValueError("--research requires a live Gemini request with Google Search support")
+        if response_format and provider not in ("openai", "openai-compatible"):
+            raise ValueError("--response-format requires a live OpenAI-compatible request")
         url = urlsplit(endpoint)
-        if (
-            not url.hostname
-            or url.username is not None
-            or url.query
-            or url.fragment
-            or not (
-                url.scheme == "https"
-                or (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1", "localhost"))
-            )
-        ):
-            raise ValueError("use an HTTPS endpoint or loopback HTTP without credentials or query")
         try:
             import httpx
         except ImportError:
@@ -242,9 +228,6 @@ def characterize(
         content = prompt(brief, notes, backend, target=target, context=context)
         headers = {"Content-Type": "application/json"}
         if gemini:
-            key = os.getenv("GEMINI_API_KEY", "")
-            if not key:
-                raise ValueError("Set GEMINI_API_KEY in your environment")
             headers["x-goog-api-key"] = key
             body: dict[str, Any] = {"contents": [{"role": "user", "parts": [{"text": content}]}]}
             if research:
@@ -254,10 +237,16 @@ def characterize(
                 )
             else:
                 body["generationConfig"] = {"responseMimeType": "application/json"}
+        elif provider == "anthropic":
+            headers.update({"x-api-key": key, "anthropic-version": "2026-10-21"})
+            body = {
+                "model": model,
+                "max_tokens": 8192,
+                "messages": [{"role": "user", "content": content}],
+            }
         else:
-            key = os.getenv("BAYESMITH_API_KEY", "")
             body = {"model": model, "messages": [{"role": "user", "content": content}]}
-            if response_format == "json":
+            if response_format == "json" or (provider == "openai" and not response_format):
                 body["response_format"] = {"type": "json_object"}
             elif response_format == "schema":
                 body["response_format"] = {
@@ -267,14 +256,13 @@ def characterize(
             if key:
                 headers["Authorization"] = f"Bearer {key}"
         payload = json.dumps(body)
-        secrets = [
-            os.getenv(name) for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "BAYESMITH_API_KEY")
-        ]
+        secrets = [key, *(os.getenv(name, "").strip() for name in KEY_NAMES)]
         if any(s and (s in content or s in endpoint or s in model) for s in secrets):
             raise ValueError("remove the API key from the inputs")
-        typer.echo(f"POST {endpoint}\n{payload}")
+        typer.echo(f"Provider {provider} | Model {model}\nPOST {endpoint}\n{payload}")
+        credentials = " and API key" if key else ""
         typer.confirm(
-            "Send this payload and the configured provider credentials to this endpoint?",
+            f"Send the payload{credentials} to {url.netloc} for {provider} ({model})?",
             abort=True,
         )
         metadata = {
@@ -296,12 +284,21 @@ def characterize(
             )
             result.raise_for_status()
             data = result.json()
-            raw = (
-                _gemini_response(data, metadata)
-                if gemini
-                else data["choices"][0]["message"]["content"]
-            )
-            if not isinstance(raw, str) or any(s and s in json.dumps(data) for s in secrets):
+            if gemini:
+                raw = _gemini_response(data, metadata)
+            elif provider == "anthropic":
+                if data["stop_reason"] != "end_turn":
+                    raise ValueError
+                raw = "".join(block["text"] for block in data["content"] if block["type"] == "text")
+            else:
+                choice = data["choices"][0]
+                if choice.get("finish_reason", "stop") != "stop":
+                    raise ValueError
+                raw = choice["message"]["content"]
+            serialized = json.dumps(data)
+            if not isinstance(raw, str) or any(
+                s and (s in raw or s in serialized) for s in secrets
+            ):
                 raise ValueError
         except httpx.TimeoutException:
             raise ValueError(
@@ -325,7 +322,7 @@ def characterize(
         hint = f" Check {field}." if field in schema.model_fields else ""
         if issue["type"] == "json_invalid":
             hint = " Expected one complete JSON object."
-            if not gemini and not response and not response_format:
+            if provider == "openai-compatible" and not response and not response_format:
                 hint += " Try --response-format json if your endpoint supports it."
         command = "bayesmith prompt --target model" if target == "model" else "bayesmith prompt"
         raise ValueError(
