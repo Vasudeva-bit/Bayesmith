@@ -1,0 +1,171 @@
+{
+  "model": {
+    "host": "127.0.0.1",
+    "model": "Qwen3-4B-Instruct-2507-Q4_K_M",
+    "payload_sha256": "24bdc48e99d2dcf28223e2872720663be2ccfbc7f5f482cec0bae2a78b41d2e6",
+    "provider": "openai-compatible",
+    "research_requested": false,
+    "response_sha256": "706a8ac8463dbc08819fba3c391a9ef343ff4f892fc17999eb2826e46b412265",
+    "source": "api"
+  },
+  "source_sha256": "57f8cad738640708aef47672dd0b49f090f9a1981d8759df227cd5fdd0c7aa31",
+  "brief_sha256": "4e872feafd92cd7cb44868b67377a1fee21fbd204c69904d06c7022184f2c4b0",
+  "notes_sha256": "877c8a8965a877736eb17aaa4c9af94ce95a0d5a69e4680e25fa4958020a94ed",
+  "runtime": {
+    "bayesmith": "1.1.0",
+    "python": "3.14.4",
+    "numpy": "2.5.4",
+    "scipy": "1.18.1",
+    "optuna": "5.0.0",
+    "cpu": "Intel(R) Core(TM) Ultra 7 155U"
+  },
+  "proposals": [
+    {
+      "trial_id": 0,
+      "params": {
+        "compresslevel": 1
+      },
+      "status": "OK",
+      "objective": 10042.0,
+      "proposal_source": "baseline"
+    },
+    {
+      "trial_id": 1,
+      "params": {
+        "compresslevel": 2
+      },
+      "status": "OK",
+      "objective": 5852.0,
+      "proposal_source": "TPESampler"
+    },
+    {
+      "trial_id": 2,
+      "params": {
+        "compresslevel": 4
+      },
+      "status": "OK",
+      "objective": 3085.0,
+      "proposal_source": "TPESampler"
+    },
+    {
+      "trial_id": 3,
+      "params": {
+        "compresslevel": 9
+      },
+      "status": "OK",
+      "objective": 2017.0,
+      "proposal_source": "TPESampler"
+    },
+    {
+      "trial_id": 4,
+      "params": {
+        "compresslevel": 9
+      },
+      "status": "DUPLICATE",
+      "objective": null,
+      "proposal_source": "TPESampler"
+    },
+    {
+      "trial_id": 5,
+      "params": {
+        "compresslevel": 3
+      },
+      "status": "OK",
+      "objective": 3994.0,
+      "proposal_source": "feasible_random"
+    },
+    {
+      "trial_id": 6,
+      "params": {
+        "compresslevel": 9
+      },
+      "status": "DUPLICATE",
+      "objective": null,
+      "proposal_source": "TPESampler"
+    },
+    {
+      "trial_id": 7,
+      "params": {
+        "compresslevel": 7
+      },
+      "status": "OK",
+      "objective": 2136.0,
+      "proposal_source": "feasible_random"
+    },
+    {
+      "trial_id": 8,
+      "params": {
+        "compresslevel": 9
+      },
+      "status": "DUPLICATE",
+      "objective": null,
+      "proposal_source": "TPESampler"
+    }
+  ],
+  "results": {
+    "mode": "real",
+    "direction": "minimize",
+    "objective": "bytes",
+    "n_trials": 9,
+    "status_counts": {
+      "OK": 6,
+      "DUPLICATE": 3
+    },
+    "baseline": {
+      "trial_id": 0,
+      "params": {
+        "compresslevel": 1
+      },
+      "objective": 10042.0
+    },
+    "best": {
+      "trial_id": 3,
+      "params": {
+        "compresslevel": 9
+      },
+      "objective": 2017.0
+    },
+    "search_outcome": "OBSERVED_GAIN_REQUIRES_CONFIRMATION",
+    "confirmation": {
+      "candidate": {
+        "compresslevel": 9
+      },
+      "pairs": [
+        {
+          "baseline": 10042.0,
+          "candidate": 2017.0
+        },
+        {
+          "candidate": 2017.0,
+          "baseline": 10042.0
+        },
+        {
+          "baseline": 10042.0,
+          "candidate": 2017.0
+        },
+        {
+          "candidate": 2017.0,
+          "baseline": 10042.0
+        },
+        {
+          "baseline": 10042.0,
+          "candidate": 2017.0
+        }
+      ],
+      "median_gain": 8025.0,
+      "wins": 5
+    },
+    "outcome": "POSITIVE_MEDIAN_IN_FRESH_PAIRS"
+  },
+  "independent_sweep_bytes": {
+    "1": 10042,
+    "2": 5852,
+    "3": 3994,
+    "4": 3085,
+    "5": 2983,
+    "6": 2127,
+    "7": 2136,
+    "8": 2081,
+    "9": 2017
+  }
+}

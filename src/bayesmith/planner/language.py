@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TextIO
 from urllib.parse import urlsplit
 
 import typer
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError, model_validator
 
 from bayesmith.schemas.profile import (
     Constraint,
@@ -65,9 +66,25 @@ class Benchmark(StrictModel):
             raise ValueError("Invalid source")
         if self.language == "python":
             try:
-                compile(self.source, "benchmark.py", "exec")
+                tree = ast.parse(self.source, "benchmark.py")
+                compile(tree, "benchmark.py", "exec")
             except (SyntaxError, OverflowError) as exc:
                 raise ValueError("Invalid benchmark syntax") from exc
+            # A common model error is to implement a second study in each trial.
+            # This catches direct calls, not arbitrary code or indirect imports.
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and (
+                        node.func.attr == "create_study"
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "optuna"
+                    )
+                ):
+                    raise ValueError(
+                        "The benchmark must measure one configuration, not launch another Optuna study"
+                    )
         return self
 
 
@@ -95,8 +112,8 @@ def prompt(
             "Optional make or cmake builds the copy, CMake outputs in project/build. "
             "Compiler include_dirs and library_dirs are relative to that project, libraries are bare names. "
             "Independently check correctness against a reference. Use representative inputs and warmup, "
-            "synchronize accelerators, exclude setup and validation from timing. Print one final JSON line "
-            'with {"objective": number} or {"objectives": {"name": number, ...}} matching the objectives, '
+            "synchronize accelerators, exclude setup and validation from timing. Print one final line "
+            'with a finite number for one objective or {"objectives": {"name": number, ...}} for two, '
             'or {"status": "CORRECTNESS_FAIL"} on failure. No placeholder implementations. '
         ),
         "openblas": "Use exactly integer P, Q, R, maximize GFLOPS. The runtime probe determines bounds and baseline. No constraints or code. ",
@@ -128,6 +145,24 @@ def prompt(
                 **({"reviewed_context": context} if context else {}),
             }
         )
+        + (
+            "\nImportant benchmark contract: Bayesmith already implements the optimizer in "
+            "run_study.py. The benchmark is ONLY a single measurement subprocess. "
+            "Do not import Optuna or BoTorch in the benchmark. Never create a study, "
+            "sample parameters, loop over configurations or choose a winner in source. "
+            "Return the optimizer strategy only as JSON metadata. "
+            "For Python import sys and json, then read params = json.loads(sys.argv[1]) "
+            "and use each named parameter directly from params. Follow the requested seed, "
+            "data generator and timing method exactly. Compare discrete answers exactly. "
+            "On failed validation print json.dumps({'status':'CORRECTNESS_FAIL'}) and stop. "
+            "For a single objective just print the numeric score as a plain number, e.g. print(score). "
+            "Never use f-strings to construct JSON. Use json.dumps for error objects and two objectives. "
+            "Keep the measurement separate from validation and limit the reference check to the requested sample. "
+            "Include benchmark.correctness. "
+            "Return the complete JSON proposal, with no commentary."
+            if target == "model"
+            else ""
+        )
     )
 
 
@@ -158,12 +193,16 @@ def characterize(
     *,
     provider: str = "openai-compatible",
     research: bool = False,
+    timeout: int = 60,
+    response_format: str | None = None,
+    response_sink: TextIO | None = None,
     backend: str = "auto",
     target: str | None = None,
     context: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     metadata: dict[str, Any] = {"source": "offline"}
     gemini = provider == "gemini"
+    schema = IntegrationProposal if target == "model" else Proposal
     if provider not in ("gemini", "openai-compatible"):
         raise ValueError("Unsupported model provider")
     if research and (not gemini or response or local_only):
@@ -218,6 +257,13 @@ def characterize(
         else:
             key = os.getenv("BAYESMITH_API_KEY", "")
             body = {"model": model, "messages": [{"role": "user", "content": content}]}
+            if response_format == "json":
+                body["response_format"] = {"type": "json_object"}
+            elif response_format == "schema":
+                body["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {"name": schema.__name__, "schema": schema.model_json_schema()},
+                }
             if key:
                 headers["Authorization"] = f"Bearer {key}"
         payload = json.dumps(body)
@@ -244,7 +290,7 @@ def characterize(
                 endpoint,
                 content=payload,
                 headers=headers,
-                timeout=60,
+                timeout=timeout,
                 follow_redirects=False,
                 trust_env=False,
             )
@@ -257,6 +303,10 @@ def characterize(
             )
             if not isinstance(raw, str) or any(s and s in json.dumps(data) for s in secrets):
                 raise ValueError
+        except httpx.TimeoutException:
+            raise ValueError(
+                f"Model request timed out after {timeout}s of inactivity. Check the endpoint or increase --model-timeout."
+            ) from None
         except httpx.HTTPStatusError as exc:
             hint = ". Check Google Search support or omit --research" if research else ""
             raise ValueError(
@@ -267,12 +317,22 @@ def characterize(
     metadata["response_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
     try:
         fenced = re.fullmatch(r"\s*```(?:json)?\s*\n(.*?)\n\s*```\s*", raw, flags=re.I | re.S)
-        schema = IntegrationProposal if target == "model" else Proposal
         proposal = schema.model_validate_json(fenced[1] if fenced else raw)
-    except ValueError:
+    except ValidationError as exc:
+        # Never echo provider content, source code or unknown field names into the terminal.
+        issue = exc.errors(include_input=False, include_url=False, include_context=False)[0]
+        field = issue["loc"][0] if issue["loc"] else None
+        hint = f" Check {field}." if field in schema.model_fields else ""
+        if issue["type"] == "json_invalid":
+            hint = " Expected one complete JSON object."
+            if not gemini and not response and not response_format:
+                hint += " Try --response-format json if your endpoint supports it."
+        command = "bayesmith prompt --target model" if target == "model" else "bayesmith prompt"
         raise ValueError(
-            "invalid model JSON. Use 'bayesmith prompt' for the expected schema"
+            f"invalid model JSON.{hint} Use '{command}' for the expected schema"
         ) from None
+    if response_sink is not None:
+        response_sink.write(raw)
     fields = proposal.model_dump(exclude_unset=True)
     for param in fields.get("parameters", []):
         param["provenance"] = "LLM-assumed"

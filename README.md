@@ -1,4 +1,4 @@
-# Bayesmith 1.1
+# Bayesmith 1.1.0
 
 Turn an engineer’s tuning brief into a standalone Bayesian optimization experiment.
 You specify what can change, what counts as correct, and what to measure.
@@ -136,6 +136,13 @@ Available algorithms and benefits depend on the device and toolkit.
 
 ### Generate a custom benchmark with a model
 
+Try the [bz2 compression experiment](examples/bz2_compression/README.md)
+with `bayesmith example copy bz2_compression`. A local Qwen model wrote the
+benchmark from an English brief and API notes. The example includes the
+original response, measured trials and instructions for replaying the
+study without a model or generating a new proposal. It uses Python’s
+standard library and Optuna.
+
 Use `--target model` to request one Python, C, C++ or CUDA source file from
 a provider. The ordinary planner accepts data only. For example, after setting
 `GEMINI_API_KEY` in the environment, try a library that is already installed.
@@ -147,6 +154,23 @@ bayesmith generate --target model --provider gemini --max-trials 8 \
   --out "$study"
 cat "$study"/{PLAN.md,config.yaml,build.py,benchmark.py}
 ```
+
+For a local OpenAI-compatible server, set `--provider openai-compatible`,
+`--endpoint http://127.0.0.1:8080/v1/chat/completions` and `--model MODEL_ID`.
+If CPU inference is slow, use `--model-timeout 600` to allow up to ten
+minutes of inactivity during the API call. The default is 60 seconds.
+This setting leaves benchmark deadlines unchanged. If the endpoint supports
+JSON object output, add `--response-format json`. Use `--response-format schema`
+with servers that accept the Bayesmith JSON schema through chat completions.
+This is optional and support varies by provider.
+
+With either provider, `--save-response` saves the validated reply as
+`response.json` alongside the harness. Reuse it with `--llm-json` and
+`--local-only` to regenerate without another API request. This file may
+contain private input details or source code. Review it before sharing
+or running the generated code, even when it passes schema validation.
+Unset `BAYESMITH_API_KEY` before connecting to a server that does not
+require credentials.
 
 For your own repository, add `--project /path/to/repo --share-context` and
 describe the relevant function, input, knobs, allowed ranges and correctness

@@ -1,5 +1,6 @@
 """End-to-end contracts for engineer-initiated project integrations."""
 
+import hashlib
 import json
 import shutil
 
@@ -182,9 +183,10 @@ def test_project_read_only_context(tmp_path):
     assert data["files"] == context(project, "custom_solver")
     brief = tmp_path / "brief.md"
     brief.write_text("Tune custom_solver")
-    assert "library.py" in cli(
-        "prompt", "--brief", brief, "--target", "model", "--project", project
-    )
+    content = cli("prompt", "--brief", brief, "--target", "model", "--project", project)
+    assert "library.py" in content
+    assert "single measurement subprocess" in content
+    assert "single measurement subprocess" not in cli("prompt", "--brief", brief)
 
 
 @pytest.mark.parametrize("share", [False, True])
@@ -220,10 +222,33 @@ def test_live_model_context_is_opt_in(tmp_path, monkeypatch, share):
         "--provider",
         "gemini",
     ]
-    result = runner.invoke(app, args + (["--share-context"] if share else []), input="y\n")
+    result = runner.invoke(
+        app, args + (["--share-context", "--save-response"] if share else []), input="y\n"
+    )
     assert result.exit_code == 0, result.output
     assert ("LOCAL_MARKER" in result.output) == share
     assert not (tmp_path / "out/build_receipt.json").exists()
+    saved = tmp_path / "out/response.json"
+    assert saved.exists() == share
+    if share:
+        assert saved.read_bytes() == response.read_bytes()
+        metadata = json.loads((tmp_path / "out/provenance.json").read_text())["llm_call_metadata"]
+        assert hashlib.sha256(saved.read_bytes()).hexdigest() == metadata["response_sha256"]
+        cli(
+            "generate",
+            "--target",
+            "model",
+            "--prompt",
+            "tune algo",
+            "--llm-json",
+            saved,
+            "--local-only",
+            "--out",
+            tmp_path / "replay",
+        )
+        assert (tmp_path / "replay/benchmark.py").read_bytes() == (
+            tmp_path / "out/benchmark.py"
+        ).read_bytes()
 
 
 def test_native_openblas_bundle_and_probe(tmp_path):
@@ -297,6 +322,7 @@ def test_cuda_hardware_probe_is_deferred(tmp_path):
         ["--target", "openblas"],
         ["--target", "unknown"],
         ["--share-context"],
+        ["--save-response"],
         ["--target", "cublaslt", "--shape", "9999x10x10"],
         ["--target", "cublaslt", "--shape", "1x2x3", "--shape", "4x5x6"],
         ["--target", "cublaslt", "--precision", "fp64"],
@@ -304,4 +330,24 @@ def test_cuda_hardware_probe_is_deferred(tmp_path):
 )
 def test_reject_incomplete_integration(tmp_path, options):
     cli("generate", "--prompt", "tune gemm", "--out", tmp_path / "out", *options, success=False)
+    assert not (tmp_path / "out").exists()
+
+
+def test_nested_optimizer_rejected_before_generation(tmp_path):
+    response = tmp_path / "nested.json"
+    proposal(response, "import optuna\nstudy = optuna.create_study()  # private-contents")
+    message = cli(
+        "generate",
+        "--target",
+        "model",
+        "--prompt",
+        "tune the library",
+        "--llm-json",
+        response,
+        "--out",
+        tmp_path / "out",
+        success=False,
+    )
+    assert "benchmark" in message
+    assert "private-contents" not in message
     assert not (tmp_path / "out").exists()

@@ -2,6 +2,10 @@
 
 ## 1.1.0
 
+- Replay a live Qwen-generated bz2 benchmark offline with
+  `bayesmith example copy bz2_compression`. Save your own model replies
+  with `--save-response`. Set `--model-timeout` for slower endpoints and
+  request JSON or schema output from compatible servers with `--response-format`.
 - Generate a private OpenBLAS SGEMM or DGEMM build and tune P/Q/R against
   the detected defaults. Try experimental cuBLASLt algorithm selection on a
   compatible NVIDIA GPU.

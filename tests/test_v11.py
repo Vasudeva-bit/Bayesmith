@@ -79,6 +79,7 @@ def test_gemini_prompt_review_and_grounding(tmp_path, monkeypatch, search):
     ]
     if search:
         args.extend(["--research", "--model", "gemini-custom"])
+        args.append("--save-response")
     assert runner.invoke(app, [*args, "--local-only"], input="y\n").exit_code != 0
     assert runner.invoke(app, args, input="n\n").exit_code != 0
     assert not calls
@@ -94,6 +95,10 @@ def test_gemini_prompt_review_and_grounding(tmp_path, monkeypatch, search):
     assert "PRIVATE_BENCHMARK" not in result.output
     assert key not in result.output
     assert all(key not in file.read_text() for file in out.iterdir())
+    if search:
+        assert (out / "response.json").read_text() == json.dumps(response)
+    else:
+        assert not (out / "response.json").exists()
     body = json.loads(kwargs["content"])
     assert ("tools" in body) == search
     assert "qLogNEHVI" in body["contents"][0]["parts"][0]["text"]
@@ -369,3 +374,127 @@ def test_research_refusal_does_not_retry_or_expose_provider_body(tmp_path, monke
     assert "HTTP 400" in result.output
     assert "PRIVATE_RESPONSE" not in result.output
     assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"), [([], 60), (["--model-timeout", "600", "--response-format", "json"], 600)]
+)
+def test_model_inactivity_timeout(tmp_path, monkeypatch, args, expected):
+    httpx = pytest.importorskip("httpx")
+    calls = []
+
+    def slow_endpoint(url, **options):
+        calls.append(options["timeout"])
+        body = json.loads(options["content"])
+        if args:
+            assert body.get("response_format") == {"type": "json_object"}
+        else:
+            assert "response_format" not in body
+        raise httpx.ReadTimeout("private server diagnostics")
+
+    monkeypatch.setattr(httpx, "post", slow_endpoint)
+    dest = tmp_path / "slow"
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            "--provider",
+            "openai-compatible",
+            "--model",
+            "test",
+            "--endpoint",
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "--prompt",
+            "Tune this library",
+            "--out",
+            str(dest),
+            *args,
+        ],
+        input="y\n",
+    )
+    assert calls == [expected]
+    assert result.exit_code != 0
+    assert "timed out" in result.output
+    assert "private server diagnostics" not in result.output
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize(
+    "mode", [["--provider", "gemini"], ["--local-only"], ["--planner", "rule-only"]]
+)
+def test_json_mode_requires_chat_api(tmp_path, mode):
+    result = runner.invoke(
+        app,
+        [
+            "generate",
+            "--prompt",
+            "test",
+            "--out",
+            str(tmp_path / "out"),
+            "--response-format",
+            "json",
+            *mode,
+        ],
+    )
+    assert result.exit_code != 0
+    assert "OpenAI-compatible" in result.output
+
+
+def test_invalid_json_does_not_leak_the_proposal(monkeypatch):
+    httpx = pytest.importorskip("httpx")
+    monkeypatch.setattr("typer.confirm", lambda *args, **kwargs: True)
+
+    def incomplete(url, **kwargs):
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={"choices": [{"message": {"content": '{"private_setting":"private value"'}}]},
+        )
+
+    monkeypatch.setattr(httpx, "post", incomplete)
+    with pytest.raises(ValueError, match="complete JSON object") as error:
+        characterize(
+            "demo",
+            None,
+            None,
+            "local-model",
+            "http://localhost:8900/v1/chat/completions",
+            False,
+            target="model",
+        )
+    assert "private" not in str(error.value)
+    assert "--response-format json" in str(error.value)
+
+
+@pytest.mark.parametrize("target", [None, "model"])
+def test_schema_request_matches_only_the_requested_mode(tmp_path, monkeypatch, target):
+    httpx = pytest.importorskip("httpx")
+    monkeypatch.setattr("typer.confirm", lambda *args, **kwargs: True)
+
+    def receive(url, **kwargs):
+        payload = json.loads(kwargs["content"])
+        form = payload["response_format"]
+        assert form["type"] == "json_schema"
+        schema = form["json_schema"]["schema"]
+        assert ("benchmark" in schema["properties"]) == (target == "model")
+        assert json.dumps(schema) in payload["messages"][0]["content"]
+        # Ignore the requested schema to confirm that local validation stays on.
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={"choices": [{"message": {"content": '{"unsupported":"redacted"}'}}]},
+        )
+
+    monkeypatch.setattr(httpx, "post", receive)
+    with pytest.raises(ValueError, match="invalid model JSON") as error:
+        characterize(
+            "measure one setting",
+            None,
+            None,
+            "local",
+            "http://localhost:8080/v1/chat/completions",
+            False,
+            target=target,
+            response_format="schema",
+        )
+    assert "redacted" not in str(error.value)

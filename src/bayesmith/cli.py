@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from importlib.util import find_spec
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -91,7 +92,24 @@ def generate_command(
     planner: str | None = typer.Option(None, "--planner"),
     llm_json: Path | None = typer.Option(None, "--llm-json", exists=True, dir_okay=False),
     model: str | None = typer.Option(None, "--model"),
+    save_response: bool = typer.Option(
+        False,
+        "--save-response",
+        help="Keep the validated model reply in response.json for offline replay.",
+    ),
     endpoint: str | None = typer.Option(None, "--endpoint", help="Full chat completions URL"),
+    response_format: str | None = typer.Option(
+        None,
+        "--response-format",
+        help="Request json or schema output from a compatible chat endpoint.",
+    ),
+    model_timeout: int = typer.Option(
+        60,
+        "--model-timeout",
+        min=1,
+        max=1800,
+        help="Model API inactivity timeout in seconds. Increase for local CPU inference.",
+    ),
     research: bool = typer.Option(
         False,
         "--research",
@@ -122,6 +140,12 @@ def generate_command(
     if backend not in {"auto", "optuna", "botorch", "sklearn"}:
         raise typer.BadParameter("choose auto, optuna, botorch, or sklearn")
     planner = planner or ("llm" if provider or llm_json else "rule-only")
+    if save_response and (planner != "llm" or llm_json or local_only):
+        raise typer.BadParameter("--save-response requires a live model request")
+    if response_format not in (None, "json", "schema"):
+        raise typer.BadParameter("Use --response-format json or schema")
+    if response_format and (planner != "llm" or provider == "gemini" or llm_json or local_only):
+        raise typer.BadParameter("--response-format requires a live OpenAI-compatible request")
     if planner not in ("rule-only", "llm"):
         raise typer.BadParameter("choose --planner rule-only or --planner llm")
     if planner == "rule-only" and (provider or llm_json or model or endpoint or research):
@@ -150,6 +174,7 @@ def generate_command(
     if project and out.resolve().is_relative_to(project.resolve()):
         raise typer.BadParameter("Choose an output directory outside the target checkout")
     proposal = metadata = None
+    reply = StringIO() if save_response else None
     source = brief or Path("prompt.md")
     try:
         scope = text if text is not None else source.read_text()
@@ -177,6 +202,9 @@ def generate_command(
                 local_only,
                 provider=provider or "openai-compatible",
                 research=research,
+                timeout=model_timeout,
+                response_format=response_format,
+                response_sink=reply,
                 backend=backend,
                 target=target,
                 context=payload_context,
@@ -255,6 +283,9 @@ def generate_command(
             inline_text=text,
             integration=integration,
         )
+        if reply is not None:
+            with (path / "response.json").open("xb") as saved:
+                saved.write(reply.getvalue().encode())
     except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from None
     console.print(f"Generated harness at {path}", style="green")
